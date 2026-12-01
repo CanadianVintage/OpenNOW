@@ -20,6 +20,7 @@ on:
     paths:
       - ".github/workflows/rk3588-image.yml"
       - "rk3588/image/**"
+      - "rk3588/vm-test/**"
 
 permissions:
   contents: read
@@ -87,3 +88,61 @@ jobs:
           compression-level: 0
           retention-days: 14
           if-no-files-found: error
+
+  vm-test:
+    name: Virtual boot test
+    needs: image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: opennow-box-orangepi5plus-image
+          path: ${{ runner.temp }}/image
+
+      - name: Install QEMU and image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-utils xz-utils e2fsprogs fdisk
+          ls -l /dev/kvm 2>/dev/null || echo "No /dev/kvm on this runner"
+          if [[ -e /dev/kvm ]]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Prepare VM copy of the image (generic kernel + fake AV1 decoder)
+        run: |
+          images=("$RUNNER_TEMP"/image/*.img.xz)
+          [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]
+          sudo bash rk3588/vm-test/prepare-vm-image.sh "${images[0]}" "$RUNNER_TEMP/vm"
+          sudo chown -R "$USER" "$RUNNER_TEMP/vm"
+
+      - name: Boot the VM and collect the report
+        run: |
+          sudo bash rk3588/vm-test/run-vm.sh "$RUNNER_TEMP/vm" "$RUNNER_TEMP/vm-results" 2700
+          sudo chown -R "$USER" "$RUNNER_TEMP/vm-results"
+
+      - name: Check results
+        if: always()
+        run: |
+          python3 rk3588/vm-test/check-report.py "$RUNNER_TEMP/vm-results/report.txt" "$RUNNER_TEMP/vm-results/summary.md" \
+            || status=$?
+          cat "$RUNNER_TEMP/vm-results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "${status:-}" ]]; then
+            echo "::group::Guest report"
+            cut -c1-400 "$RUNNER_TEMP/vm-results/report.txt" || true
+            echo "::endgroup::"
+            echo "::group::Last 300 lines of the VM serial console"
+            tail -n 300 "$RUNNER_TEMP/vm-results/serial.log" | cut -c1-400 || true
+            echo "::endgroup::"
+          fi
+          exit "${status:-0}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: virtual-boot-test-results
+          path: ${{ runner.temp }}/vm-results/
+          retention-days: 14
+          if-no-files-found: warn
