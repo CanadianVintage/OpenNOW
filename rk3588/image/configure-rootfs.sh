@@ -26,7 +26,7 @@ installed_kernel=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-im
 BRANCH=$(cut -d- -f3 <<<"$installed_kernel")
 LINUXFAMILY=$(cut -d- -f4- <<<"$installed_kernel")
 BOARD=$(sed -n 's/^BOARD=//p' /etc/armbian-release /etc/armbian-image-release 2>/dev/null | head -n 1 | tr -d '"')
-BOARD=${BOARD:-orangepi5-plus}
+BOARD=${BOARD:-unknown}
 echo "Installed kernel branch $BRANCH, family $LINUXFAMILY, board $BOARD"
 if [[ "$BRANCH" != "$kernel_branch" ]]; then
   echo "Switching kernel branch from $BRANCH to $kernel_branch"

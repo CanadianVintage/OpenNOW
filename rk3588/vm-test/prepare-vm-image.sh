@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turn a copy of the Orange Pi 5 Plus SD image into something QEMU can boot.
+# Turn a copy of the Orange Pi SD image into something QEMU can boot.
 #
 # QEMU can't emulate the RK3588 itself, so this keeps the image's root
 # filesystem (OpenNOW, kiosk service, packages, users) and swaps in Debian's

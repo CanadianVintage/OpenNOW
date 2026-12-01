@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Print download URLs, best first and one per line, for the newest Armbian
-Orange Pi 5 Plus image that is Debian trixie, mainline "current" kernel,
-minimal variant.
+image for a board that is Debian trixie, mainline "current" kernel, minimal
+variant.
+
+Usage: pick-armbian-image.py <all-images.json> [board]
+The board is Armbian's board name, such as orangepi5 (the default) or
+orangepi5-plus.
 
 Reads Armbian's all-images.json. Matches on the image file name so it does not
 depend on the exact JSON field names, which Armbian has changed over time. The
@@ -13,8 +17,12 @@ import json
 import re
 import sys
 
+BOARD = sys.argv[2] if len(sys.argv) > 2 else "orangepi5"
+# Armbian capitalises the board name in file names (Orangepi5, Orangepi5-plus).
+# The underscores on both sides keep orangepi5 from matching orangepi5-plus.
 PATTERN = re.compile(
-    r"Armbian_(?P<version>[0-9][0-9.]*)_Orangepi5-plus_trixie_current_[0-9.]+_minimal\.img\.xz$"
+    rf"Armbian_(?P<version>[0-9][0-9.]*)_{re.escape(BOARD)}_trixie_current_[0-9.]+_minimal\.img\.xz$",
+    re.IGNORECASE,
 )
 
 
@@ -52,7 +60,7 @@ def main():
         data = json.load(handle)
     found = list(entries(data))
     if not found:
-        print("No trixie/current/minimal Orange Pi 5 Plus image in all-images.json", file=sys.stderr)
+        print(f"No trixie/current/minimal {BOARD} image in all-images.json", file=sys.stderr)
         sys.exit(1)
     newest = max(found, key=version_key)
     print("Selected Armbian entry:\n" + json.dumps(newest, indent=2), file=sys.stderr)

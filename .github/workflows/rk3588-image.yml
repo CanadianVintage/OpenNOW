@@ -1,6 +1,6 @@
 name: RK3588 SD card image
 
-# Builds a ready-to-flash SD card image for the Orange Pi 5 Plus that boots
+# Builds a ready-to-flash SD card image for the Orange Pi 5 that boots
 # straight into OpenNOW. It uses the OpenNOW .deb from the newest successful
 # "RK3588 ARM64 build and test" run on main.
 
@@ -11,6 +11,10 @@ on:
         description: Armbian .img.xz URL to start from (leave empty for the newest trixie/current minimal)
         type: string
         default: ""
+      board:
+        description: Armbian board name to build for
+        type: string
+        default: orangepi5
   workflow_run:
     workflows: ["RK3588 ARM64 build and test"]
     types: [completed]
@@ -32,7 +36,7 @@ concurrency:
 
 jobs:
   image:
-    name: Build Orange Pi 5 Plus image
+    name: Build Orange Pi image
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -75,15 +79,16 @@ jobs:
       - name: Build image
         env:
           ARMBIAN_URL: ${{ inputs.armbian_url }}
+          BOARD: ${{ inputs.board || 'orangepi5' }}
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
-          sudo bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
+          sudo BOARD="$BOARD" bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
           ls -lh "$RUNNER_TEMP/image-out"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opennow-box-orangepi5plus-image
+          name: opennow-box-image
           path: ${{ runner.temp }}/image-out/*
           compression-level: 0
           retention-days: 14
@@ -101,7 +106,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: opennow-box-orangepi5plus-image
+          name: opennow-box-image
           path: ${{ runner.temp }}/image
 
       - name: Install QEMU and image tools

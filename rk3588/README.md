@@ -1,13 +1,14 @@
-# OpenNOW box for the Orange Pi 5 Plus (RK3588)
+# OpenNOW box for the Orange Pi 5 (RK3588S)
 
-A small GeForce NOW box: an Orange Pi 5 Plus that boots straight into OpenNOW's
-controller-friendly TV interface.
+A small GeForce NOW box: an Orange Pi 5 that boots straight into OpenNOW's
+controller-friendly TV interface. The 4GB model is enough; OpenNOW needs well
+under that.
 
 ## Get the SD card image
 
 1. Open the repository's **Actions** tab and pick **RK3588 SD card image**.
-2. Open the newest green run and download **opennow-box-orangepi5plus-image**.
-3. Unzip the download. Inside is `opennow-box-orangepi5plus-<version>.img.xz`
+2. Open the newest green run and download **opennow-box-image**.
+3. Unzip the download. Inside is `opennow-box-orangepi5-<version>.img.xz`
    and its `.sha256` checksum.
 
 The image is rebuilt automatically after every successful ARM64 build on `main`.
@@ -18,7 +19,9 @@ You can also start a build by hand with **Run workflow**.
 1. Write the `.img.xz` file to a microSD card (16GB or larger) with
    [balenaEtcher](https://etcher.balena.io). You don't need to unzip the `.xz`.
 2. Put the card in the Orange Pi, connect HDMI to one of the TV's HDMI 2.1
-   ports, plug in Ethernet and the 8BitDo receivers, then connect power.
+   ports, plug in Ethernet and the 8BitDo receivers, then connect a 5V 4A USB-C
+   power supply. The board has three USB-A ports; a fourth receiver needs a
+   USB-C to USB-A adapter in the USB-C port.
 3. The first boot takes a few minutes while the system expands to fill the card.
    OpenNOW then opens full screen. Sign in to GeForce NOW once and you're set.
 
@@ -45,7 +48,7 @@ Useful commands once logged in:
 
 | Part | What it does |
 | --- | --- |
-| Armbian (Debian trixie) with the "edge" kernel (Linux 7.0 or newer) | Operating system and drivers for the RK3588: AV1 and H.265 video decoders, GPU, HDMI, 2.5GbE, USB |
+| Armbian (Debian trixie) with the "edge" kernel (Linux 7.0 or newer) | Operating system and drivers for the RK3588: AV1 and H.265 video decoders, GPU, HDMI, Ethernet, USB |
 | Mesa | Open-source GPU drivers for the Mali-G610 |
 | PipeWire | Audio over HDMI |
 | cage | A minimal display server that shows one app full screen |
@@ -76,6 +79,13 @@ patterns), so the test checks that:
 - the kiosk service starts, and `cage` and OpenNOW are running
 - OpenNOW finds a V4L2 request AV1 decoder
 
-It can't test the real AV1 decoder, the Mali GPU, HDMI 2.1 output, the 2.5GbE
+It can't test the real AV1 decoder, the Mali GPU, HDMI 2.1 output, the Ethernet
 chip or the 8BitDo receivers. Those need the board. The files are in
 `rk3588/vm-test/`, and none of the test-only changes go into the real image.
+
+## Other boards
+
+The image targets the Orange Pi 5 by default. Any RK3588 or RK3588S board that
+Armbian publishes a Debian trixie "current" minimal image for should work: run
+the **RK3588 SD card image** workflow by hand and set **board** to its Armbian
+name (for example `orangepi5-plus`), or pass `BOARD=<name>` to `build-image.sh`.
