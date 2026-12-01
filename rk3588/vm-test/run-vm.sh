@@ -26,7 +26,6 @@ qemu-system-aarch64 -M virt "${accel[@]}" -smp 4 -m 4096 \
   -kernel "$work/vmlinuz" -initrd "$work/initrd.img" \
   -append "root=/dev/vda${root_part} rw console=ttyAMA0 systemd.show_status=1" \
   -drive "file=$work/disk.img,format=raw,if=virtio" \
-  -device virtio-gpu-pci,xres=1920,yres=1080 \
   -device qemu-xhci -device usb-kbd -device usb-tablet \
   -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
   -serial "file:$serial" -display none -monitor none \
@@ -45,9 +44,20 @@ until grep -q "=== BOOT-TEST-DONE ===" "$serial"; do
     break
   fi
   sleep 10
+  # Show progress in the job log about once a minute.
+  if (( SECONDS % 60 < 10 )); then
+    echo "[$(date +%T)] last console line: $(tail -n 1 "$serial" | tr -cd '[:print:]' | cut -c1-160)"
+  fi
 done
+if ! grep -q "=== BOOT-TEST-DONE ===" "$serial"; then
+  python3 "$(dirname "$0")/qmp-status.py" "$qmp" || true
+fi
 
-python3 "$(dirname "$0")/qmp-screenshot.py" "$qmp" "$results/screen.png" || echo "Screenshot failed" >&2
+# The guest prints its screenshot as base64 between markers.
+sed -n '/=== SCREENSHOT-BEGIN ===/,/=== SCREENSHOT-END ===/p' "$serial" \
+  | sed '1d;$d' | tr -d '\r\n' | base64 -d > "$results/screen.png" 2>/dev/null \
+  && [[ -s "$results/screen.png" ]] && echo "Saved $results/screen.png" \
+  || { rm -f "$results/screen.png"; echo "No screenshot in the boot report" >&2; }
 kill "$qemu_pid" 2>/dev/null || true
 wait "$qemu_pid" 2>/dev/null || true
 grep -q "=== BOOT-TEST-DONE ===" "$serial"

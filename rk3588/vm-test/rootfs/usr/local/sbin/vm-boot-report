@@ -1,7 +1,7 @@
 #!/bin/bash
 # Waits for the kiosk to settle, then prints what the test checks to the
 # serial console between BOOT-TEST markers.
-settle=${VM_TEST_SETTLE_SECONDS:-120}
+settle=${VM_TEST_SETTLE_SECONDS:-180}
 sleep "$settle"
 echo "=== BOOT-TEST REPORT ==="
 echo "kernel: $(uname -r)"
@@ -23,4 +23,15 @@ echo "--- failed units ---"
 systemctl --failed --no-legend --plain
 echo "--- kiosk journal ---"
 journalctl -b -u opennow-kiosk.service --no-pager | tail -n 60
+echo "--- screenshot ---"
+uid=$(id -u gfn)
+if runuser -u gfn -- env XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY=wayland-0 \
+     grim /tmp/vm-screen.png 2>/tmp/grim.err; then
+  echo "=== SCREENSHOT-BEGIN ==="
+  base64 -w 0 /tmp/vm-screen.png
+  echo
+  echo "=== SCREENSHOT-END ==="
+else
+  echo "screenshot failed: $(cat /tmp/grim.err)"
+fi
 echo "=== BOOT-TEST-DONE ==="

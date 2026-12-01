@@ -5,7 +5,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
-apt-get install -y --no-install-recommends linux-image-arm64 initramfs-tools
+apt-get install -y --no-install-recommends linux-image-arm64 initramfs-tools grim
 kver=$(basename "$(ls -d /lib/modules/*-arm64 | sort -V | tail -n 1)")
 
 if ! find "/lib/modules/$kver" -name 'visl.ko*' | grep -q .; then
