@@ -17,8 +17,17 @@ apt-get install -y --no-install-recommends \
 # switch kernels: install the new branch's kernel, device trees and board
 # support package, then remove the old branch's packages.
 kernel_branch=${KERNEL_BRANCH:-edge}
-# shellcheck disable=SC1091
-. /etc/armbian-release
+# Work out the installed branch and kernel family from the kernel package name
+# (linux-image-<branch>-<family>), since the release files don't always name them.
+echo "Armbian release info:"; cat /etc/armbian-release /etc/armbian-image-release 2>/dev/null || true
+installed_kernel=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-*' \
+  | awk '$1 == "ii" && $2 ~ /^linux-image-(current|edge|legacy|vendor)-/ {print $2}' | head -n 1)
+[[ -n "$installed_kernel" ]] || { echo "No Armbian kernel package installed" >&2; exit 1; }
+BRANCH=$(cut -d- -f3 <<<"$installed_kernel")
+LINUXFAMILY=$(cut -d- -f4- <<<"$installed_kernel")
+BOARD=$(sed -n 's/^BOARD=//p' /etc/armbian-release /etc/armbian-image-release 2>/dev/null | head -n 1 | tr -d '"')
+BOARD=${BOARD:-orangepi5-plus}
+echo "Installed kernel branch $BRANCH, family $LINUXFAMILY, board $BOARD"
 if [[ "$BRANCH" != "$kernel_branch" ]]; then
   echo "Switching kernel branch from $BRANCH to $kernel_branch"
   new_pkgs=("linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY")
@@ -30,7 +39,7 @@ if [[ "$BRANCH" != "$kernel_branch" ]]; then
     "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY" "armbian-bsp-cli-$BOARD-$BRANCH" 2>/dev/null \
     | awk '$1 == "ii" {print $2}' || true)
   [[ ${#old_pkgs[@]} -gt 0 ]] && apt-get purge -y "${old_pkgs[@]}"
-  sed -i "s/^BRANCH=.*/BRANCH=$kernel_branch/" /etc/armbian-release
+  sed -i "s/^BRANCH=.*/BRANCH=$kernel_branch/" /etc/armbian-release /etc/armbian-image-release 2>/dev/null || true
 fi
 kver=$(dpkg-query -W -f='${Version}' "linux-image-$kernel_branch-$LINUXFAMILY")
 kernel_release=$(ls /lib/modules | sort -V | tail -n 1)
