@@ -14,8 +14,8 @@ apt-get install -y --no-install-recommends \
 # Switch to Armbian's "edge" kernel branch. Linux 7.0 added the RK3588's H.265
 # decoder (needed for 4K120 streams) and the HDMI PHY's FRL support; Armbian's
 # "current" branch is still 6.x. This mirrors what armbian-config does when you
-# switch kernels: install the new branch's kernel, device trees and board
-# support package, then remove the old branch's packages.
+# switch kernels: install the new branch's kernel and device trees, then remove
+# the old branch's.
 kernel_branch=${KERNEL_BRANCH:-edge}
 # Work out the installed branch and kernel family from the kernel package name
 # (linux-image-<branch>-<family>), since the release files don't always name them.
@@ -30,20 +30,21 @@ BOARD=${BOARD:-orangepi5-plus}
 echo "Installed kernel branch $BRANCH, family $LINUXFAMILY, board $BOARD"
 if [[ "$BRANCH" != "$kernel_branch" ]]; then
   echo "Switching kernel branch from $BRANCH to $kernel_branch"
-  new_pkgs=("linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY")
-  bsp="armbian-bsp-cli-$BOARD-$kernel_branch"
-  apt-cache show "$bsp" >/dev/null 2>&1 && new_pkgs+=("$bsp")
-  apt-get install -y --no-install-recommends "${new_pkgs[@]}"
-  # Only packages still installed (the new board package may already have replaced the old one).
-  mapfile -t old_pkgs < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
-    "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY" "armbian-bsp-cli-$BOARD-$BRANCH" 2>/dev/null \
-    | awk '$1 == "ii" {print $2}' || true)
-  [[ ${#old_pkgs[@]} -gt 0 ]] && apt-get purge -y "${old_pkgs[@]}"
-  sed -i "s/^BRANCH=.*/BRANCH=$kernel_branch/" /etc/armbian-release /etc/armbian-image-release 2>/dev/null || true
+  apt-get install -y --no-install-recommends \
+    "linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY"
+  apt-get purge -y "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY"
+  # The board support package (armbian-bsp-cli-$BOARD-$BRANCH) is left as it
+  # is: it holds board settings, not the kernel, and the edge variant ships the
+  # same files, so dpkg refuses to install it alongside.
 fi
 kver=$(dpkg-query -W -f='${Version}' "linux-image-$kernel_branch-$LINUXFAMILY")
 kernel_release=$(ls /lib/modules | sort -V | tail -n 1)
 echo "Kernel package $kver, kernel $kernel_release"
+ls -l /boot
+# The boot script loads /boot/Image, /boot/uInitrd and /boot/dtb; all must point at the new kernel.
+for f in Image uInitrd dtb; do
+  [[ -e "/boot/$f" ]] || { echo "/boot/$f is missing after the kernel switch" >&2; exit 1; }
+done
 if [[ "$kernel_branch" == edge ]] && ! printf '7.0\n%s\n' "$kernel_release" | sort -C -V; then
   echo "The edge kernel ($kernel_release) is older than 7.0" >&2
   exit 1
