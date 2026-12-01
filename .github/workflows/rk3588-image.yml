@@ -119,15 +119,20 @@ jobs:
           sudo chown -R "$USER" "$RUNNER_TEMP/vm"
 
       - name: Boot the VM and collect the report
-        run: bash rk3588/vm-test/run-vm.sh "$RUNNER_TEMP/vm" "$RUNNER_TEMP/vm-results" 2700
+        run: |
+          sudo bash rk3588/vm-test/run-vm.sh "$RUNNER_TEMP/vm" "$RUNNER_TEMP/vm-results" 2700
+          sudo chown -R "$USER" "$RUNNER_TEMP/vm-results"
 
       - name: Check results
         if: always()
         run: |
-          python3 rk3588/vm-test/check-report.py "$RUNNER_TEMP/vm-results/serial.log" "$RUNNER_TEMP/vm-results/summary.md" \
+          python3 rk3588/vm-test/check-report.py "$RUNNER_TEMP/vm-results/report.txt" "$RUNNER_TEMP/vm-results/summary.md" \
             || status=$?
           cat "$RUNNER_TEMP/vm-results/summary.md" >> "$GITHUB_STEP_SUMMARY"
           if [[ -n "${status:-}" ]]; then
+            echo "::group::Guest report"
+            cut -c1-400 "$RUNNER_TEMP/vm-results/report.txt" || true
+            echo "::endgroup::"
             echo "::group::Last 300 lines of the VM serial console"
             tail -n 300 "$RUNNER_TEMP/vm-results/serial.log" | cut -c1-400 || true
             echo "::endgroup::"

@@ -32,6 +32,8 @@ fi
 
 update-initramfs -c -k "$kver" 2>/dev/null || update-initramfs -u -k "$kver"
 systemctl enable vm-boot-report.service
+# Keep Armbian's first-login prompt off the serial console the test reads.
+systemctl mask serial-getty@ttyAMA0.service
 # Armbian's first-boot resize expects a real SD card; nothing to grow here.
 systemctl disable armbian-resize-filesystem.service 2>/dev/null || true
 apt-get clean

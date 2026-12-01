@@ -1,13 +1,12 @@
 [Unit]
-Description=Virtual boot test report (writes results to the serial console)
+Description=Virtual boot test report (saves results to disk, then powers off)
 After=opennow-kiosk.service multi-user.target
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/vm-boot-report
-StandardOutput=tty
-StandardError=tty
-TTYPath=/dev/ttyAMA0
+StandardOutput=journal+console
+StandardError=journal+console
 
 [Install]
 WantedBy=graphical.target

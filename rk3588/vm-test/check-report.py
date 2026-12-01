@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the virtual boot test's serial log and write a Markdown summary.
 
-Usage: check-report.py <serial.log> <summary.md>
+Usage: check-report.py <report.txt> <summary.md>
 Exits non-zero if any required check fails.
 """
 import json
@@ -15,7 +15,10 @@ def field(report, name):
 
 
 def main():
-    log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+    try:
+        log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+    except FileNotFoundError:
+        log = ""
     start = log.rfind("=== BOOT-TEST REPORT ===")
     report = log[start:] if start >= 0 else ""
 
@@ -47,6 +50,7 @@ def main():
         ("Kiosk service active", field(report, "kiosk_state") == "active", field(report, "kiosk_state") or "no report"),
         ("cage compositor running", field(report, "cage_running") == "yes", field(report, "cage_running") or "no report"),
         ("OpenNOW running", field(report, "opennow_running") == "yes", field(report, "opennow_running") or "no report"),
+        ("Screenshot taken", field(report, "screenshot") == "saved", field(report, "screenshot") or "no report"),
         ("Fake AV1 decoder (visl) loaded", field(report, "visl_loaded") == "yes", field(report, "visl_loaded") or "no report"),
         ("OpenNOW finds the V4L2 request AV1 decoder", av1_ok, av1_detail),
     ]
