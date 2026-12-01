@@ -13,8 +13,13 @@ sleep "$settle"
   echo "kernel: $(uname -r)"
   echo "kiosk_state: $(systemctl is-active opennow-kiosk.service)"
   echo "cage_running: $(pgrep -x cage >/dev/null && echo yes || echo no)"
-  echo "opennow_running: $(pgrep -f /opt/opennow/usr/bin/opennow-qt >/dev/null && echo yes || echo no)"
+  # OpenNOW is cage's child process (cage's own command line also names it).
+  cage_pid=$(pgrep -x cage | head -n 1)
+  child_args=$([[ -n "$cage_pid" ]] && ps -o args= --ppid "$cage_pid")
+  echo "opennow_running: $(grep -q opennow <<<"$child_args" && echo yes || echo no)"
   echo "visl_loaded: $(lsmod | grep -q '^visl ' && echo yes || echo no)"
+  echo "--- kiosk user processes ---"
+  ps -u gfn -o pid,ppid,stat,etime,args 2>&1 | cut -c1-200
   echo "--- devices ---"
   ls -l /dev/video* /dev/media* /dev/dri/* 2>&1
   echo "--- decoder probe (as kiosk user) ---"
@@ -28,7 +33,7 @@ sleep "$settle"
   echo "--- screenshot ---"
   uid=$(id -u gfn)
   if timeout 60 runuser -u gfn -- env XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY=wayland-0 \
-       grim "$out/screen.png" 2>&1; then
+       grim /tmp/vm-screen.png 2>&1 && cp /tmp/vm-screen.png "$out/screen.png"; then
     echo "screenshot: saved"
   else
     echo "screenshot: failed"
@@ -37,6 +42,8 @@ sleep "$settle"
   systemctl --failed --no-legend --plain
   echo "--- kiosk journal ---"
   journalctl -b -u opennow-kiosk.service --no-pager | tail -n 60
+  echo "--- kiosk user journal ---"
+  journalctl -b _UID="$(id -u gfn)" --no-pager | tail -n 60
   echo "=== BOOT-TEST-DONE ==="
 } > "$out/report.txt" 2>&1
 sync
