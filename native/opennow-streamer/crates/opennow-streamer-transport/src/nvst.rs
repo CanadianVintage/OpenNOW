@@ -1969,7 +1969,7 @@ fn parse_audio_track(value: &Value) -> Result<NvstAudioTrack, NvstConfigError> {
         .get("channels")
         .and_then(Value::as_u64)
         .and_then(|value| u8::try_from(value).ok())
-        .filter(|value| matches!(*value, 1 | 2))
+        .filter(|value| matches!(*value, 1 | 2 | 6 | 8))
         .ok_or(NvstConfigError::InvalidAudioTrack)?;
     let mid = match object.get("mid") {
         Some(Value::String(value)) if !value.is_empty() && value.len() <= 64 => value.clone(),

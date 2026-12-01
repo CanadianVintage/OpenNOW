@@ -38,7 +38,9 @@ pub use video::{
 pub use vulkan_device::{SharedVulkanDevice, VulkanDeviceInfo};
 
 #[cfg(target_os = "linux")]
-pub use audio::{AudioBackend, AudioBackendPreference, AudioConfig, AudioPacket};
+pub use audio::{
+    AudioBackend, AudioBackendPreference, AudioConfig, AudioPacket, OpusChannelLayout,
+};
 #[cfg(target_os = "linux")]
 pub use audio_devices::{AudioOutputDevice, audio_output_devices};
 #[cfg(target_os = "linux")]

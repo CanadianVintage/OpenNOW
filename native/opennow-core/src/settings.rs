@@ -580,6 +580,12 @@ impl SettingsStore {
         );
         normalize_choice(
             &mut self.values,
+            "audioChannels",
+            &["stereo", "5.1", "7.1"],
+            "stereo",
+        );
+        normalize_choice(
+            &mut self.values,
             "statsOverlayPosition",
             &["bottom-left", "bottom-right", "top-left", "top-right"],
             "bottom-left",
@@ -1433,6 +1439,7 @@ fn defaults() -> Map<String, Value> {
         "shortcutScreenshot":"Ctrl+F11", "shortcutToggleRecording":"F12",
         "shortcutSaveClip":"Ctrl+F12", "shortcutToggleFrameGeneration":"Ctrl+Shift+G",
         "microphoneMode":"disabled", "microphoneDeviceId":"", "hideStreamButtons":false,
+        "audioChannels":"stereo",
         "muteWhenOutOfFocus":false, "backgroundStreamReminder":false,
         "showAntiAfkIndicator":true, "antiAfkReminderEveryMinutes":15,
         "antiAfkReminderDurationSeconds":5, "showStatsOnLaunch":false,
@@ -2464,6 +2471,7 @@ mod tests {
             .set("audioOutputDevice", json!("Selected headphones"))
             .unwrap();
         assert_eq!(store.all()["microphoneMode"], json!("disabled"));
+        assert_eq!(store.all()["audioChannels"], json!("stereo"));
         store
             .set("microphoneDeviceId", json!("old-device-id"))
             .unwrap();

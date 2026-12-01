@@ -1448,7 +1448,7 @@ fn prepare_on_endpoint(
         "hidDeviceMask":hid_device_mask,
         "microphoneOnBundle":microphone_available,
         "codec":codec,
-        "audioTrack":{"payloadType":111,"codec":"opus","clockRateHz":48000,"channels":2,"mid":"0"},
+        "audioTrack":{"payloadType":111,"codec":"opus","clockRateHz":48000,"channels":requested_audio_channels(context),"mid":"0"},
         "timeoutMs":VIDEO_TIMEOUT_MS,
         "startupTimeoutMs":VIDEO_STARTUP_TIMEOUT_MS
     });
@@ -1660,6 +1660,36 @@ fn omit_server_announce_attributes(announce: &str, describe: &str) -> String {
     filtered
 }
 
+/// Speaker channels the user asked for: 2 (stereo), 6 (5.1) or 8 (7.1). Only the Linux
+/// audio path decodes multichannel Opus, so other platforms always ask for stereo.
+fn requested_audio_channels(context: &SessionContext) -> u8 {
+    audio_channels_for(&context.settings, cfg!(target_os = "linux"))
+}
+
+fn audio_channels_for(settings: &Value, surround_supported: bool) -> u8 {
+    match settings["audioChannels"].as_str() {
+        Some("5.1") if surround_supported => 6,
+        Some("7.1") if surround_supported => 8,
+        _ => 2,
+    }
+}
+
+/// ANNOUNCE lines that ask the server for surround audio. The keys are the official
+/// client's (`x-nv-audio.surround.*`); the channel mask is the standard speaker mask
+/// for the layout (5.1: FL FR FC LFE BL BR; 7.1 adds SL SR).
+fn surround_announce_lines(channels: u8) -> Vec<String> {
+    let mask = match channels {
+        6 => 0x3f,
+        8 => 0x63f,
+        _ => return Vec::new(),
+    };
+    vec![
+        "a=x-nv-audio.surround.enable:1".to_owned(),
+        format!("a=x-nv-audio.surround.numChannels:{channels}"),
+        format!("a=x-nv-audio.surround.channelMask:{mask}"),
+    ]
+}
+
 fn build_announce(context: &SessionContext, params: AnnounceParams<'_>) -> String {
     let (width, height) = resolution(context);
     let fps = negotiated_fps(context);
@@ -1796,6 +1826,7 @@ fn build_announce(context: &SessionContext, params: AnnounceParams<'_>) -> Strin
         lines.push("a=x-nv-general.rtcMicOnNativeBundle:1".to_owned());
         lines.push("a=x-nv-mic.micSsrcConfig.senderSsrc:1".to_owned());
     }
+    lines.extend(surround_announce_lines(requested_audio_channels(context)));
     lines.extend(announce_color_lines(params.stream));
     lines.extend([
         "t=0 0".to_owned(),
@@ -2983,6 +3014,33 @@ mod tests {
             );
             assert!(sdp.contains(expected));
         }
+    }
+
+    #[test]
+    fn surround_setting_maps_to_channels_only_where_supported() {
+        for (setting, channels) in [("stereo", 2), ("5.1", 6), ("7.1", 8), ("quad", 2)] {
+            let settings = json!({"audioChannels": setting});
+            assert_eq!(audio_channels_for(&settings, true), channels, "{setting}");
+            assert_eq!(audio_channels_for(&settings, false), 2, "{setting}");
+        }
+        assert_eq!(audio_channels_for(&json!({}), true), 2);
+    }
+
+    #[test]
+    fn surround_announce_asks_for_the_layout_with_its_speaker_mask() {
+        assert!(surround_announce_lines(2).is_empty());
+        assert_eq!(
+            surround_announce_lines(6),
+            [
+                "a=x-nv-audio.surround.enable:1",
+                "a=x-nv-audio.surround.numChannels:6",
+                "a=x-nv-audio.surround.channelMask:63",
+            ]
+        );
+        assert_eq!(
+            surround_announce_lines(8)[2],
+            "a=x-nv-audio.surround.channelMask:1599"
+        );
     }
 
     #[test]

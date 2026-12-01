@@ -83,6 +83,22 @@ DesktopSettingsPanel {
         }
     }
     DesktopSettingsRow {
+        // Only the Linux streamer decodes and plays surround so far.
+        visible: Qt.platform.os === "linux"
+        width: parent.width; paperStyle: true; glyph: "wave"
+        title: qsTr("Speaker channels")
+        description: qsTr("Surround needs a 5.1 or 7.1 sound system and applies to the next session. If GeForce NOW sends stereo, OpenNOW plays stereo.")
+        DesktopSettingsSegmented {
+            objectName: "audioChannelsOptions"
+            options: [{label: qsTr("Stereo"), value: "stereo", width: 100},
+                {label: "5.1", value: "5.1", width: 70},
+                {label: "7.1", value: "7.1", width: 70}]
+            selectedIndex: ShellStore.settings.audioChannels === "7.1" ? 2
+                : ShellStore.settings.audioChannels === "5.1" ? 1 : 0
+            onSelected: (index, item) => ShellStore.setSetting("audioChannels", item.value)
+        }
+    }
+    DesktopSettingsRow {
         width: parent.width; paperStyle: true; glyph: "wave"
         title: qsTr("Mute when out of focus")
         description: qsTr("Silence stream audio while using another app. Audio returns when you switch back to OpenNOW.")
