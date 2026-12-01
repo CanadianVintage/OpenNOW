@@ -55,3 +55,22 @@ Useful commands once logged in:
 
 The image build lives in `rk3588/image/`. `build-image.sh` does the work and
 `.github/workflows/rk3588-image.yml` runs it on GitHub's ARM64 machines.
+
+## Virtual boot test
+
+After each image build, GitHub boots a throwaway copy of the image in QEMU, a
+virtual ARM64 computer, to catch setup mistakes before you flash a card. The
+results appear on the workflow run's summary page, and a screenshot and serial
+log are saved under **virtual-boot-test-results**.
+
+QEMU can't emulate the RK3588 itself, so the test copy swaps in Debian's generic
+ARM64 kernel and adds `visl`, Linux's virtual video decoder. visl accepts AV1
+through the same interface as the RK3588's hardware decoder (but outputs test
+patterns), so the test checks that:
+
+- the kiosk service starts, and `cage` and OpenNOW are running
+- OpenNOW finds a V4L2 request AV1 decoder
+
+It can't test the real AV1 decoder, the Mali GPU, HDMI 2.1 output, the 2.5GbE
+chip or the 8BitDo receivers. Those need the board. The files are in
+`rk3588/vm-test/`, and none of the test-only changes go into the real image.

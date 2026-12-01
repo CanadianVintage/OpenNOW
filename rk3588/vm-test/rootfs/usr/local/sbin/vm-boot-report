@@ -1,0 +1,26 @@
+#!/bin/bash
+# Waits for the kiosk to settle, then prints what the test checks to the
+# serial console between BOOT-TEST markers.
+settle=${VM_TEST_SETTLE_SECONDS:-120}
+sleep "$settle"
+echo "=== BOOT-TEST REPORT ==="
+echo "kernel: $(uname -r)"
+echo "kiosk_state: $(systemctl is-active opennow-kiosk.service)"
+echo "cage_running: $(pgrep -x cage >/dev/null && echo yes || echo no)"
+echo "opennow_running: $(pgrep -f /opt/opennow/usr/bin/opennow-qt >/dev/null && echo yes || echo no)"
+echo "visl_loaded: $(lsmod | grep -q '^visl ' && echo yes || echo no)"
+echo "--- devices ---"
+ls -l /dev/video* /dev/media* /dev/dri/* 2>&1
+echo "--- decoder probe (as kiosk user) ---"
+echo -n "probe_json: "
+echo '{"id":"hello","type":"hello","protocolVersion":8}' \
+  | timeout 120 runuser -u gfn -- env LD_LIBRARY_PATH=/opt/opennow/usr/lib \
+      /opt/opennow/usr/bin/opennow-streamer 2>/tmp/probe.err | head -n 1
+echo
+echo "--- probe stderr ---"
+tail -n 20 /tmp/probe.err
+echo "--- failed units ---"
+systemctl --failed --no-legend --plain
+echo "--- kiosk journal ---"
+journalctl -b -u opennow-kiosk.service --no-pager | tail -n 60
+echo "=== BOOT-TEST-DONE ==="
