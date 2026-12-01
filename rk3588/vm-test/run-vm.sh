@@ -28,7 +28,7 @@ qemu-system-aarch64 -M virt "${accel[@]}" -smp 4 -m 4096 \
   -drive "file=$work/disk.img,format=raw,if=virtio" \
   -device virtio-gpu-pci,xres=1920,yres=1080 \
   -device qemu-xhci -device usb-kbd -device usb-tablet \
-  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+  -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
   -serial "file:$serial" -display none -monitor none \
   -qmp "unix:$qmp,server=on,wait=off" &
 qemu_pid=$!
