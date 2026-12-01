@@ -1,0 +1,89 @@
+name: RK3588 SD card image
+
+# Builds a ready-to-flash SD card image for the Orange Pi 5 Plus that boots
+# straight into OpenNOW. It uses the OpenNOW .deb from the newest successful
+# "RK3588 ARM64 build and test" run on main.
+
+on:
+  workflow_dispatch:
+    inputs:
+      armbian_url:
+        description: Armbian .img.xz URL to start from (leave empty for the newest trixie/current minimal)
+        type: string
+        default: ""
+  workflow_run:
+    workflows: ["RK3588 ARM64 build and test"]
+    types: [completed]
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/rk3588-image.yml"
+      - "rk3588/image/**"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rk3588-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build Orange Pi 5 Plus image
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find the OpenNOW ARM64 build to use
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          if [[ -n "$TRIGGER_RUN_ID" ]]; then
+            run_id=$TRIGGER_RUN_ID
+          else
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rk3588-arm64.yml/runs?branch=main&status=success&per_page=1" \
+              --jq '.workflow_runs[0].id')
+            if [[ -z "$run_id" || "$run_id" == null ]]; then
+              # main has no finished build yet: fall back to the newest successful build on any branch.
+              run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rk3588-arm64.yml/runs?status=success&per_page=1" \
+                --jq '.workflow_runs[0].id')
+            fi
+          fi
+          [[ -n "$run_id" && "$run_id" != null ]] || { echo "No successful ARM64 build on main yet" >&2; exit 1; }
+          echo "Using OpenNOW build from run $run_id"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: opennow-rk3588-arm64
+          run-id: ${{ steps.build.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/opennow
+
+      - name: Install image tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xz-utils e2fsprogs fdisk
+
+      - name: Build image
+        env:
+          ARMBIAN_URL: ${{ inputs.armbian_url }}
+        run: |
+          debs=("$RUNNER_TEMP"/opennow/*.deb)
+          [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
+          sudo bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
+          ls -lh "$RUNNER_TEMP/image-out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennow-box-orangepi5plus-image
+          path: ${{ runner.temp }}/image-out/*
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error

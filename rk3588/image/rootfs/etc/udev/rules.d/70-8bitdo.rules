@@ -1,0 +1,5 @@
+# 8BitDo controllers and 2.4GHz receivers (USB vendor 2dc8).
+# Give the logged-in kiosk session raw HID access so SDL can read every
+# controller feature, not just the generic gamepad interface.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2dc8", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2dc8", MODE="0660", TAG+="uaccess"
