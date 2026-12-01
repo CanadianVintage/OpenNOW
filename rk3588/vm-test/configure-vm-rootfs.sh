@@ -16,11 +16,18 @@ if ! find "/lib/modules/$kver" -name 'visl.ko*' | grep -q .; then
     "linux-headers-$kver" linux-source build-essential bc xz-utils
   tarball=$(ls /usr/src/linux-source-*.tar.xz | sort -V | tail -n 1)
   tar -xf "$tarball" -C /tmp --wildcards '*/drivers/media/test-drivers/visl/*'
-  srcdir=$(ls -d /tmp/linux-source-*/drivers/media/test-drivers/visl | head -n 1)
+  # The trace headers name their own location relative to the full kernel
+  # tree; point them at a copy instead, since only headers are installed. The
+  # path is spelled into a macro, so avoid words like "linux" that the compiler
+  # predefines.
+  srcdir=/usr/local/src/visl
+  rm -rf "$srcdir"
+  cp -r "$(ls -d /tmp/linux-source-*/drivers/media/test-drivers/visl | head -n 1)" "$srcdir"
+  sed -i "s|^#define TRACE_INCLUDE_PATH .*|#define TRACE_INCLUDE_PATH $srcdir|" "$srcdir"/visl-trace-*.h
   make -C "/lib/modules/$kver/build" M="$srcdir" CONFIG_VIDEO_VISL=m modules
   install -D -m 0644 "$srcdir/visl.ko" "/lib/modules/$kver/updates/visl.ko"
   depmod "$kver"
-  rm -rf /tmp/linux-source-*
+  rm -rf /tmp/linux-source-* "$srcdir"
 fi
 
 update-initramfs -c -k "$kver" 2>/dev/null || update-initramfs -u -k "$kver"
