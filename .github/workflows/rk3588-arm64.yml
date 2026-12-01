@@ -1,0 +1,116 @@
+name: RK3588 ARM64 build and test
+
+# Builds OpenNOW natively on GitHub's free ARM64 runners (public repos only),
+# runs the Rust and Qt test suites, and packages an ARM64 .deb and AppImage
+# for the Orange Pi 5 Plus (RK3588) streaming box.
+#
+# This fork does not have the Blacksmith runners that upstream's workflows use,
+# so this workflow uses GitHub-hosted runners and standard caches instead.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/rk3588-arm64.yml"
+      - ".github/actions/**"
+      - "opennow-qt/**"
+      - "native/**"
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rk3588-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, test and package (ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      SDL_VERSION: release-3.2.20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check runner architecture
+        run: test "$(uname -m)" = aarch64
+
+      - name: Record build version
+        run: |
+          version=$(python3 opennow-qt/packaging/nightly_release.py version \
+            --run "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT" --channel nightly)
+          echo "OPENNOW_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: linux_arm64
+          target: desktop
+          arch: linux_gcc_arm64
+          modules: qtmultimedia qtshadertools qtwaylandcompositor
+          cache: true
+          cache-key-prefix: rk3588-qt-linux-arm64
+
+      - name: Install Linux media dependencies
+        uses: ./.github/actions/linux-dependencies
+        with:
+          arch: aarch64
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rk3588-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            native/opennow-core -> ../../build/opennow-qt-release/rust-target
+            native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
+
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: arm64
+          parallel: "4"
+
+      - name: Linux streamer decoder tests (includes V4L2 request / AV1 probing)
+        run: cargo test --locked --manifest-path native/opennow-streamer/Cargo.toml -p opennow-streamer-platform-linux --lib
+
+      - name: Configure Qt release
+        run: |
+          cmake -S opennow-qt -B build/opennow-qt-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DOPENNOW_BUILD_VERSION="$OPENNOW_BUILD_VERSION" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install"
+
+      - name: Build Qt release
+        run: cmake --build build/opennow-qt-release --config Release --parallel 4
+
+      - name: Test Qt shell
+        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop
+
+      - name: Create Linux AppImage and DEB and smoke-test
+        uses: ./.github/actions/linux-package
+        with:
+          arch: aarch64
+          channel: nightly
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennow-rk3588-arm64
+          path: |
+            build/qt-packages/*.AppImage
+            build/qt-packages/*.deb
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
