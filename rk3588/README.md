@@ -45,13 +45,18 @@ Useful commands once logged in:
 
 | Part | What it does |
 | --- | --- |
-| Armbian (Debian trixie, mainline kernel) | Operating system and drivers for the RK3588: AV1 video decoder, GPU, HDMI, 2.5GbE, USB |
+| Armbian (Debian trixie) with the "edge" kernel (Linux 7.0 or newer) | Operating system and drivers for the RK3588: AV1 and H.265 video decoders, GPU, HDMI, 2.5GbE, USB |
 | Mesa | Open-source GPU drivers for the Mali-G610 |
 | PipeWire | Audio over HDMI |
 | cage | A minimal display server that shows one app full screen |
 | OpenNOW | The GeForce NOW client, from this repository's ARM64 build |
 | `opennow-kiosk.service` | Logs in the locked-down `gfn` user on the TV and runs OpenNOW, restarting it if it closes |
 | `70-8bitdo.rules` | Gives OpenNOW full access to 8BitDo controllers and receivers |
+
+Armbian's "current" kernel is still Linux 6.x, so the build switches the image
+to Armbian's "edge" kernel. Linux 7.0 added the RK3588's H.265 decoder, which can
+handle 4K120 streams (the AV1 decoder stops at 4K60). To build with the
+"current" kernel instead, run the build with `KERNEL_BRANCH=current`.
 
 The image build lives in `rk3588/image/`. `build-image.sh` does the work and
 `.github/workflows/rk3588-image.yml` runs it on GitHub's ARM64 machines.

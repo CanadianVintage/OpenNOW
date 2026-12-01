@@ -3,8 +3,10 @@
 # boots straight into OpenNOW.
 #
 # Starts from an official Armbian minimal image (Debian trixie, mainline
-# "current" kernel), adds the OpenNOW .deb, the cage kiosk compositor, Mesa GPU
-# drivers, PipeWire audio and the files under rootfs/, then compresses the result.
+# "current" kernel), switches it to Armbian's newer "edge" kernel (Linux 7.0 or
+# later, for the RK3588 H.265 decoder), adds the OpenNOW .deb, the cage kiosk
+# compositor, Mesa GPU drivers, PipeWire audio and the files under rootfs/, then
+# compresses the result. Set KERNEL_BRANCH=current to keep the original kernel.
 #
 # Must run as root on an ARM64 Linux host (the chroot runs natively, no QEMU).
 #
@@ -87,7 +89,7 @@ cp -L /etc/resolv.conf "$mnt/etc/resolv.conf"
 cp "$deb" "$mnt/tmp/opennow.deb"
 cp -r "$here/rootfs/." "$mnt/"
 cp "$here/configure-rootfs.sh" "$mnt/tmp/configure-rootfs.sh"
-chroot "$mnt" /bin/bash /tmp/configure-rootfs.sh
+chroot "$mnt" /usr/bin/env KERNEL_BRANCH="${KERNEL_BRANCH:-edge}" /bin/bash /tmp/configure-rootfs.sh
 rm -f "$mnt/tmp/opennow.deb" "$mnt/tmp/configure-rootfs.sh"
 
 rm -f "$mnt/etc/resolv.conf"
