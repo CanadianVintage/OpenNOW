@@ -96,8 +96,14 @@ jobs:
       - name: Build Qt release
         run: cmake --build build/opennow-qt-release --config Release --parallel 4
 
+      # The real-speed motion smoke tests have a fixed 5-second budget that assumes
+      # upstream's 8-vCPU runners. On GitHub's 4-vCPU runner they time out when they
+      # share the CPU with other software-rendered tests, so run them on their own.
       - name: Test Qt shell
-        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop
+        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -E '^qml-motion-'
+
+      - name: Test Qt motion smoke tests (serially)
+        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 1 --no-tests=error -LE interactive-desktop -R '^qml-motion-'
 
       - name: Create Linux AppImage and DEB and smoke-test
         uses: ./.github/actions/linux-package
