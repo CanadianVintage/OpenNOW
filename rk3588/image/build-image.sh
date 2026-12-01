@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build a ready-to-flash SD card image for the Orange Pi 5 Plus (RK3588) that
-# boots straight into OpenNOW.
+# Build a ready-to-flash SD card image for an RK3588 board (the Orange Pi 5 by
+# default) that boots straight into OpenNOW.
 #
 # Starts from an official Armbian minimal image (Debian trixie, mainline
 # "current" kernel), switches it to Armbian's newer "edge" kernel (Linux 7.0 or
@@ -9,6 +9,8 @@
 # compresses the result. Set KERNEL_BRANCH=current to keep the original kernel.
 #
 # Must run as root on an ARM64 Linux host (the chroot runs natively, no QEMU).
+# Set BOARD to another Armbian board name (such as orangepi5-plus) to build for
+# a different board.
 #
 # Usage: build-image.sh <opennow.deb> <output-dir> [armbian-image-url]
 set -euo pipefail
@@ -17,6 +19,7 @@ deb=$(realpath "$1")
 out=$(realpath -m "$2")
 image_url=${3:-}
 here=$(cd "$(dirname "$0")" && pwd)
+board=${BOARD:-orangepi5}
 work=$(mktemp -d)
 mnt="$work/mnt"
 loop=""
@@ -41,9 +44,9 @@ if [[ -n "$image_url" ]]; then
   urls=("$image_url")
 else
   curl -fsSL --retry 3 https://github.armbian.com/all-images.json -o "$work/all-images.json"
-  mapfile -t urls < <(python3 "$here/pick-armbian-image.py" "$work/all-images.json" || true)
+  mapfile -t urls < <(python3 "$here/pick-armbian-image.py" "$work/all-images.json" "$board" || true)
   # Armbian's own "latest image" redirect, as a last resort.
-  urls+=("https://dl.armbian.com/orangepi5-plus/Trixie_current_minimal")
+  urls+=("https://dl.armbian.com/$board/Trixie_current_minimal")
 fi
 # Try each link in turn; the final URL after redirects names the image file.
 name=""
@@ -56,7 +59,7 @@ for url in "${urls[@]}"; do
   fi
 done
 [[ -n "$name" ]] || { echo "Could not download any Armbian image" >&2; exit 1; }
-[[ "$name" == *.img.xz ]] || name="armbian-orangepi5plus.img.xz"
+[[ "$name" == *.img.xz ]] || name="armbian-$board.img.xz"
 mv "$work/download.img.xz" "$work/$name"
 echo "Downloaded $image_url"
 if curl -fsSL --retry 3 -o "$work/$name.sha" "$image_url.sha"; then
@@ -100,7 +103,7 @@ trap - EXIT
 
 # 4. Compress.
 version=$(dpkg-deb -f "$deb" Version)
-final="$out/opennow-box-orangepi5plus-${version}.img"
+final="$out/opennow-box-${board}-${version}.img"
 mv "$img" "$final"
 xz -T0 -6 "$final"
 (cd "$out" && sha256sum "$(basename "$final").xz" > "$(basename "$final").xz.sha256")
