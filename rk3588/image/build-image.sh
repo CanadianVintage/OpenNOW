@@ -35,13 +35,28 @@ trap cleanup EXIT
 mkdir -p "$out" "$mnt"
 
 # 1. Find the newest Armbian trixie/current minimal image for the board.
-if [[ -z "$image_url" ]]; then
+if [[ -n "$image_url" ]]; then
+  urls=("$image_url")
+else
   curl -fsSL --retry 3 https://github.armbian.com/all-images.json -o "$work/all-images.json"
-  image_url=$(python3 "$here/pick-armbian-image.py" "$work/all-images.json")
+  mapfile -t urls < <(python3 "$here/pick-armbian-image.py" "$work/all-images.json" || true)
+  # Armbian's own "latest image" redirect, as a last resort.
+  urls+=("https://dl.armbian.com/orangepi5-plus/Trixie_current_minimal")
 fi
-echo "Armbian image: $image_url"
-name=$(basename "$image_url")
-curl -fL --retry 3 -o "$work/$name" "$image_url"
+# Try each link in turn; the final URL after redirects names the image file.
+name=""
+for url in "${urls[@]}"; do
+  echo "Trying Armbian image: $url"
+  if final=$(curl -fL --retry 3 -o "$work/download.img.xz" -w '%{url_effective}' "$url"); then
+    name=$(basename "${final%%\?*}")
+    image_url=$final
+    break
+  fi
+done
+[[ -n "$name" ]] || { echo "Could not download any Armbian image" >&2; exit 1; }
+[[ "$name" == *.img.xz ]] || name="armbian-orangepi5plus.img.xz"
+mv "$work/download.img.xz" "$work/$name"
+echo "Downloaded $image_url"
 if curl -fsSL --retry 3 -o "$work/$name.sha" "$image_url.sha"; then
   (cd "$work" && awk -v f="$name" '{print $1"  "f}' "$name.sha" | sha256sum --check --strict)
 else
