@@ -11,6 +11,7 @@ sleep "$settle"
 {
   echo "=== BOOT-TEST REPORT ==="
   echo "kernel: $(uname -r)"
+  echo "board_kernel: $(ls /lib/modules | grep -v -- '-arm64$' | sort -V | tail -n 1)"
   echo "kiosk_state: $(systemctl is-active opennow-kiosk.service)"
   echo "cage_running: $(pgrep -x cage >/dev/null && echo yes || echo no)"
   # OpenNOW is cage's child process (cage's own command line also names it).

@@ -58,7 +58,8 @@ def main():
     lines = ["## Virtual boot test", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
     for name, ok, detail in checks:
         lines.append(f"| {name} | {'✅' if ok else '❌'} | {str(detail).replace('|', '/')} |")
-    lines += ["", f"Generic kernel: `{field(report, 'kernel') or 'unknown'}`",
+    lines += ["", f"Board kernel in the image: `{field(report, 'board_kernel') or 'unknown'}`",
+              "", f"Generic kernel used by the VM: `{field(report, 'kernel') or 'unknown'}`",
               "", "The screenshot and full serial log are in the run's artifacts."]
     summary = "\n".join(lines) + "\n"
     open(sys.argv[2], "w", encoding="utf-8").write(summary)
