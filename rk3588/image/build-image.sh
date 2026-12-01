@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Build a ready-to-flash SD card image for the Orange Pi 5 Plus (RK3588) that
+# boots straight into OpenNOW.
+#
+# Starts from an official Armbian minimal image (Debian trixie, mainline
+# "current" kernel), adds the OpenNOW .deb, the cage kiosk compositor, Mesa GPU
+# drivers, PipeWire audio and the files under rootfs/, then compresses the result.
+#
+# Must run as root on an ARM64 Linux host (the chroot runs natively, no QEMU).
+#
+# Usage: build-image.sh <opennow.deb> <output-dir> [armbian-image-url]
+set -euo pipefail
+
+deb=$(realpath "$1")
+out=$(realpath -m "$2")
+image_url=${3:-}
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+mnt="$work/mnt"
+loop=""
+
+cleanup() {
+  set +e
+  for m in dev/pts dev proc sys run; do
+    mountpoint -q "$mnt/$m" && umount -l "$mnt/$m"
+  done
+  mountpoint -q "$mnt" && umount -l "$mnt"
+  [[ -n "$loop" ]] && losetup -d "$loop"
+}
+trap cleanup EXIT
+
+[[ "$(id -u)" == 0 ]] || { echo "run as root" >&2; exit 1; }
+[[ "$(uname -m)" == aarch64 ]] || { echo "run on an ARM64 host" >&2; exit 1; }
+[[ -f "$deb" ]] || { echo "missing OpenNOW .deb: $deb" >&2; exit 1; }
+mkdir -p "$out" "$mnt"
+
+# 1. Find the newest Armbian trixie/current minimal image for the board.
+if [[ -n "$image_url" ]]; then
+  urls=("$image_url")
+else
+  curl -fsSL --retry 3 https://github.armbian.com/all-images.json -o "$work/all-images.json"
+  mapfile -t urls < <(python3 "$here/pick-armbian-image.py" "$work/all-images.json" || true)
+  # Armbian's own "latest image" redirect, as a last resort.
+  urls+=("https://dl.armbian.com/orangepi5-plus/Trixie_current_minimal")
+fi
+# Try each link in turn; the final URL after redirects names the image file.
+name=""
+for url in "${urls[@]}"; do
+  echo "Trying Armbian image: $url"
+  if final=$(curl -fL --retry 3 -o "$work/download.img.xz" -w '%{url_effective}' "$url"); then
+    name=$(basename "${final%%\?*}")
+    image_url=$final
+    break
+  fi
+done
+[[ -n "$name" ]] || { echo "Could not download any Armbian image" >&2; exit 1; }
+[[ "$name" == *.img.xz ]] || name="armbian-orangepi5plus.img.xz"
+mv "$work/download.img.xz" "$work/$name"
+echo "Downloaded $image_url"
+if curl -fsSL --retry 3 -o "$work/$name.sha" "$image_url.sha"; then
+  (cd "$work" && awk -v f="$name" '{print $1"  "f}' "$name.sha" | sha256sum --check --strict)
+else
+  echo "warning: no .sha checksum published for $name" >&2
+fi
+xz -d -T0 "$work/$name"
+img="$work/${name%.xz}"
+
+# 2. Grow the image so there is room for the new packages. Armbian expands the
+#    filesystem to fill the SD card on first boot anyway.
+truncate -s +2G "$img"
+table=$(sfdisk -J "$img")
+label=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["partitiontable"]["label"])' <<<"$table")
+root_part=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin)["partitiontable"]["partitions"]))' <<<"$table")
+# A GPT disk keeps a backup header at the very end; move it to the new end first.
+[[ "$label" == gpt ]] && sfdisk --relocate gpt-bak-std "$img"
+echo ", +" | sfdisk --no-reread -N "$root_part" "$img"
+loop=$(losetup -fP --show "$img")
+e2fsck -fy "${loop}p${root_part}" || [[ $? -le 1 ]]
+resize2fs "${loop}p${root_part}"
+
+# 3. Mount and chroot.
+mount "${loop}p${root_part}" "$mnt"
+for m in dev dev/pts proc sys run; do mount --bind "/$m" "$mnt/$m"; done
+mv "$mnt/etc/resolv.conf" "$mnt/etc/resolv.conf.image" 2>/dev/null || true
+cp -L /etc/resolv.conf "$mnt/etc/resolv.conf"
+
+cp "$deb" "$mnt/tmp/opennow.deb"
+cp -r "$here/rootfs/." "$mnt/"
+cp "$here/configure-rootfs.sh" "$mnt/tmp/configure-rootfs.sh"
+chroot "$mnt" /bin/bash /tmp/configure-rootfs.sh
+rm -f "$mnt/tmp/opennow.deb" "$mnt/tmp/configure-rootfs.sh"
+
+rm -f "$mnt/etc/resolv.conf"
+mv "$mnt/etc/resolv.conf.image" "$mnt/etc/resolv.conf" 2>/dev/null || true
+cleanup
+loop=""
+trap - EXIT
+
+# 4. Compress.
+version=$(dpkg-deb -f "$deb" Version)
+final="$out/opennow-box-orangepi5plus-${version}.img"
+mv "$img" "$final"
+xz -T0 -6 "$final"
+(cd "$out" && sha256sum "$(basename "$final").xz" > "$(basename "$final").xz.sha256")
+echo "Built $final.xz"

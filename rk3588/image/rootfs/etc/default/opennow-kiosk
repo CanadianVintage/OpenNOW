@@ -1,0 +1,4 @@
+# Arguments passed to OpenNOW when the kiosk starts.
+# --console   controller-first TV interface
+# --fullscreen  fill the whole screen
+OPENNOW_ARGS="--console --fullscreen"
