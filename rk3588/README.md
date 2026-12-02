@@ -48,10 +48,10 @@ Useful commands once logged in:
 
 | Part | What it does |
 | --- | --- |
-| Armbian (Debian trixie) with the "edge" kernel (Linux 7.0 or newer) | Operating system and drivers for the RK3588: AV1 and H.265 video decoders, GPU, HDMI, Ethernet, USB |
+| Armbian (Debian trixie) with the "edge" kernel (Linux 7.0 or newer), plus one HDR patch | Operating system and drivers for the RK3588: AV1 and H.265 video decoders, GPU, HDMI, Ethernet, USB |
 | Mesa | Open-source GPU drivers for the Mali-G610 |
 | PipeWire | Audio over HDMI |
-| cage | A minimal display server that shows one app full screen |
+| sway 1.12 | The display server. It shows OpenNOW full screen and switches the TV to HDR |
 | OpenNOW | The GeForce NOW client, from this repository's ARM64 build |
 | `opennow-kiosk.service` | Logs in the locked-down `gfn` user on the TV and runs OpenNOW, restarting it if it closes |
 | `70-8bitdo.rules` | Gives OpenNOW full access to 8BitDo controllers and receivers |
@@ -61,8 +61,32 @@ to Armbian's "edge" kernel. Linux 7.0 added the RK3588's H.265 decoder, which ca
 handle 4K120 streams (the AV1 decoder stops at 4K60). To build with the
 "current" kernel instead, run the build with `KERNEL_BRANCH=current`.
 
-The image build lives in `rk3588/image/`. `build-image.sh` does the work and
-`.github/workflows/rk3588-image.yml` runs it on GitHub's ARM64 machines.
+## HDR
+
+The box streams in HDR when the TV supports it and HDR is on in OpenNOW's
+settings. Three parts make that work:
+
+- OpenNOW decodes 10-bit H.265 on the RK3588's hardware decoder.
+- sway 1.12, built from source because Debian trixie's sway is too old,
+  switches the HDMI output to HDR10 at start-up (`output * hdr on` in
+  `/etc/opennow/sway-kiosk.conf`). Everything else on screen is shown in HDR
+  too.
+- The kernel carries one extra patch: the HDMI Colorspace setting, which tells
+  the TV the picture uses BT.2020 colours. See `image/kernel/README.md`.
+
+sway leaves HDR off, and logs why in `journalctl -u opennow-kiosk -b`, when
+the TV doesn't report HDR support or the GPU's Vulkan driver can't be used.
+If sway can't start with Vulkan at all, the kiosk restarts it with OpenGL ES in
+SDR.
+
+Over HDMI 2.0, 4K at 60Hz and 1440p at 120Hz only fit 8 bits per colour in
+RGB, so HDR there can show some banding. HDMI 2.1 (FRL) support in the kernel
+will lift that.
+
+The image build lives in `rk3588/image/`. `build-kernel.sh` builds the patched
+kernel, `build-sway.sh` builds sway, `build-image.sh` puts the image together,
+and `.github/workflows/rk3588-image.yml` runs them on GitHub's ARM64 machines.
+The kernel and sway builds are cached between runs.
 
 ## Virtual boot test
 
@@ -76,7 +100,7 @@ ARM64 kernel and adds `visl`, Linux's virtual video decoder. visl accepts AV1
 through the same interface as the RK3588's hardware decoder (but outputs test
 patterns), so the test checks that:
 
-- the kiosk service starts, and `cage` and OpenNOW are running
+- the kiosk service starts, and `sway` and OpenNOW are running
 - OpenNOW finds a V4L2 request AV1 decoder
 
 It can't test the real AV1 decoder, the Mali GPU, HDMI 2.1 output, the Ethernet
