@@ -265,10 +265,12 @@ fn select_embedded_fallback(
             ("vaapi", DecoderPreference::VaApiOnly),
             ("v4l2", DecoderPreference::V4l2Only),
         ] {
-            if name == "v4l2" && stream.hdr {
+            // HDR is always 10-bit; V4L2 request decoders present it only
+            // when their capability lists 10bit_420 (checked below).
+            if name == "v4l2" && stream.hdr && stream.color_quality.bit_depth() != 10 {
                 continue;
             }
-            if stream.color_quality.bit_depth() == 10 && name != "vaapi" {
+            if stream.color_quality.bit_depth() == 10 && !matches!(name, "vaapi" | "v4l2") {
                 continue;
             }
             if !matches!(requested, "auto" | "hardware")
@@ -509,16 +511,27 @@ fn v4l2_capability(
             } else {
                 None
             };
+            // 10-bit (and so HDR) needs a decoder that also writes linear
+            // NV15, which the presenter unpacks on the GPU (RK3588 rkvdec).
+            let ten_bit = available
+                && codec == "h265"
+                && capabilities
+                    .codec_decoder("v4l2-request-10bit", codec)
+                    .available;
             CodecCapability {
                 max_decode_dimensions: request.max_decode_dimensions.filter(|_| available).map(
                     |[width, height]| opennow_streamer_protocol::DecodeDimensions { width, height },
                 ),
-                hdr_supported: Some(false),
-                hdr_color_qualities: None,
-                color_qualities: Some(if available {
-                    vec!["8bit_420"]
+                hdr_supported: Some(ten_bit),
+                hdr_color_qualities: Some(if ten_bit {
+                    vec!["10bit_420"]
                 } else {
                     Vec::new()
+                }),
+                color_qualities: Some(match (available, ten_bit) {
+                    (true, true) => vec!["8bit_420", "10bit_420"],
+                    (true, false) => vec!["8bit_420"],
+                    _ => Vec::new(),
                 }),
                 codec,
                 available,
@@ -805,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn hevc_request_is_available_without_stateful_h264_and_never_ten_bit() {
+    fn hevc_request_without_nv15_capture_is_eight_bit_only() {
         let mut capabilities = snapshot(false, false, false, true, vec!["wayland"]);
         capabilities
             .decoders
@@ -848,6 +861,73 @@ mod tests {
             select_embedded_fallback("v4l2", stream, &[backend]).path,
             LinuxVideoPath::Software
         );
+        assert!(!v4l2_capability(&capabilities, "x11").available);
+    }
+
+    #[test]
+    fn hevc_request_with_nv15_capture_offers_ten_bit_hdr() {
+        let mut capabilities = snapshot(false, false, false, true, vec!["wayland"]);
+        capabilities
+            .decoders
+            .push(capability("v4l2-request-h265", true));
+        capabilities
+            .decoders
+            .push(capability("v4l2-request-10bit-h265", true));
+        // A 10-bit probe result never adds 10-bit to other codecs.
+        capabilities
+            .decoders
+            .push(capability("v4l2-request-av1", true));
+        capabilities
+            .decoders
+            .push(capability("v4l2-request-10bit-av1", true));
+        let backend = v4l2_capability(&capabilities, "wayland");
+        let codec = |name: &str| {
+            backend
+                .codecs
+                .iter()
+                .find(|codec| codec.codec == name)
+                .unwrap()
+                .clone()
+        };
+        let h265 = codec("h265");
+        assert_eq!(h265.color_qualities, Some(vec!["8bit_420", "10bit_420"]));
+        assert_eq!(h265.hdr_supported, Some(true));
+        assert_eq!(h265.hdr_color_qualities, Some(vec!["10bit_420"]));
+        let av1 = codec("av1");
+        assert_eq!(av1.color_qualities, Some(vec!["8bit_420"]));
+        assert_eq!(av1.hdr_supported, Some(false));
+
+        let mut stream = crate::MediaStreamConfig {
+            codec: crate::MediaVideoCodec::H265,
+            color_quality: crate::MediaColorQuality::TenBit420,
+            hdr: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_embedded_fallback("auto", stream, std::slice::from_ref(&backend)).path,
+            LinuxVideoPath::Hardware(DecoderPreference::V4l2Only)
+        );
+        assert_eq!(
+            select_embedded_fallback("v4l2", stream, std::slice::from_ref(&backend)).path,
+            LinuxVideoPath::Hardware(DecoderPreference::V4l2Only)
+        );
+        // AV1 HDR stays off the request decoder.
+        stream.codec = crate::MediaVideoCodec::Av1;
+        assert_eq!(
+            select_embedded_fallback("v4l2", stream, std::slice::from_ref(&backend)).path,
+            LinuxVideoPath::Software
+        );
+        // Without the 10-bit probe the same HDR stream is refused.
+        stream.codec = crate::MediaVideoCodec::H265;
+        capabilities
+            .decoders
+            .retain(|decoder| decoder.name != "v4l2-request-10bit-h265");
+        let eight_bit = v4l2_capability(&capabilities, "wayland");
+        assert_eq!(
+            select_embedded_fallback("v4l2", stream, &[eight_bit]).path,
+            LinuxVideoPath::Software
+        );
+        // 10-bit is not offered without presentation either.
         assert!(!v4l2_capability(&capabilities, "x11").available);
     }
 
@@ -925,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn ten_bit_fallback_uses_only_explicit_vaapi_profiles() {
+    fn ten_bit_fallback_uses_only_explicit_vaapi_and_v4l2_profiles() {
         let stream = crate::MediaStreamConfig {
             codec: crate::MediaVideoCodec::H265,
             color_quality: crate::MediaColorQuality::TenBit420,
@@ -954,20 +1034,30 @@ mod tests {
                 LinuxVideoPath::Hardware(DecoderPreference::VaApiOnly)
             );
         }
-        for name in ["cuda", "v4l2", "ffmpeg"] {
+        backend.backend = "v4l2";
+        for requested in ["auto", "hardware", "v4l2"] {
+            assert_eq!(
+                select_embedded_fallback(requested, stream, &[backend.clone()]).path,
+                LinuxVideoPath::Hardware(DecoderPreference::V4l2Only)
+            );
+        }
+        for name in ["cuda", "ffmpeg"] {
             backend.backend = name;
             assert_eq!(
                 select_embedded_fallback("auto", stream, &[backend.clone()]).path,
                 LinuxVideoPath::Software
             );
         }
-        backend.backend = "vaapi";
-        for qualities in [None, Some(vec![]), Some(vec!["8bit_420"])] {
-            backend.codecs[0].color_qualities = qualities;
-            assert_eq!(
-                select_embedded_fallback("auto", stream, &[backend.clone()]).path,
-                LinuxVideoPath::Software
-            );
+        for name in ["vaapi", "v4l2"] {
+            backend.backend = name;
+            for qualities in [None, Some(vec![]), Some(vec!["8bit_420"])] {
+                backend.codecs[0].color_qualities = qualities;
+                assert_eq!(
+                    select_embedded_fallback("auto", stream, &[backend.clone()]).path,
+                    LinuxVideoPath::Software
+                );
+            }
+            backend.codecs[0].color_qualities = Some(vec!["8bit_420", "10bit_420"]);
         }
     }
 

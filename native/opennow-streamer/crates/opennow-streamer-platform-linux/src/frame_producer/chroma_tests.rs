@@ -213,6 +213,7 @@ fn chroma_impulse_conversion_distinguishes_left_center_and_top_left() {
                 framebuffer,
                 cpu: None,
                 sand: None,
+                nv15: None,
                 owned_input_views: Vec::new(),
                 frame: None,
             });

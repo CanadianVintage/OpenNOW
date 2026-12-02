@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use ash::vk::{self, Handle};
 
+mod nv15;
 mod sand;
 
 use crate::{
@@ -248,7 +249,11 @@ impl LinuxGpuFrameProducer {
 
     pub fn frame(&self, frame: DecodedVideoFrame) -> Result<LinuxGpuFrame> {
         frame.validate()?;
-        if let Some(dmabuf) = frame.dmabuf.as_ref().filter(|frame| sand::is_sand(frame)) {
+        if let Some(dmabuf) = frame
+            .dmabuf
+            .as_ref()
+            .filter(|frame| sand::is_sand(frame) || nv15::is_nv15(frame))
+        {
             sand::wait_ready(dmabuf, DECODE_WAIT_TIMEOUT)?;
         }
         // This method runs on opennow-embedded-linux-frame-publisher. Retain the
@@ -394,6 +399,8 @@ pub enum PreparedLinuxFrame {
     Vulkan(PreparedVulkanFrame),
     DmaBuf(Arc<ImportedNv12Frame>),
     Sand(sand::ImportedSandFrame),
+    // Boxed: the imported buffer carries a whole `ash::Device` table.
+    Nv15(Box<nv15::ImportedNv15Frame>),
     Cpu(CpuNv12Frame),
 }
 
@@ -407,6 +414,7 @@ impl PreparedLinuxFrame {
             Self::Vulkan(frame) => &frame.source,
             Self::DmaBuf(frame) => &frame.source,
             Self::Sand(frame) => &frame.source,
+            Self::Nv15(frame) => &frame.source,
             Self::Cpu(frame) => &frame.source,
         }
     }
@@ -525,6 +533,7 @@ struct FrameSlotResources {
     framebuffer: vk::Framebuffer,
     cpu: Option<CpuUploadResources>,
     sand: Option<sand::SandImages>,
+    nv15: Option<nv15::Nv15Images>,
     owned_input_views: Vec<vk::ImageView>,
     frame: Option<PreparedLinuxFrame>,
 }
@@ -732,6 +741,10 @@ impl LinuxFrameProducer {
             DmaBufImportRoute::Sand => {
                 sand::import(&self.instance, self.physical_device, &self.device, frame)
                     .map(PreparedLinuxFrame::Sand)
+            }
+            DmaBufImportRoute::Nv15 => {
+                nv15::import(&self.instance, self.physical_device, &self.device, frame)
+                    .map(|frame| PreparedLinuxFrame::Nv15(Box::new(frame)))
             }
             DmaBufImportRoute::Image => self
                 .import_dmabuf(Arc::clone(&frame))
@@ -1094,6 +1107,7 @@ impl LinuxFrameProducer {
             framebuffer,
             cpu: None,
             sand: None,
+            nv15: None,
             owned_input_views: Vec::new(),
             frame: None,
         });
@@ -1140,6 +1154,26 @@ impl LinuxFrameProducer {
                     self.render.queue_family,
                     frame,
                 );
+                Ok(images.views())
+            }
+            PreparedLinuxFrame::Nv15(frame) => {
+                if resources.nv15.is_none() {
+                    resources.nv15 = Some(nv15::Nv15Images::new(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        self.render.queue_family,
+                        width,
+                        height,
+                    )?);
+                }
+                let images = resources.nv15.as_mut().expect("NV15 images initialized");
+                images.record(
+                    &self.device,
+                    command_buffer,
+                    self.render.queue_family,
+                    frame,
+                )?;
                 Ok(images.views())
             }
             PreparedLinuxFrame::Cpu(frame) => {
@@ -1238,7 +1272,9 @@ impl LinuxFrameProducer {
                         .subresource_range(image_color_range()),
                 );
             }
-            PreparedLinuxFrame::Cpu(_) | PreparedLinuxFrame::Sand(_) => {}
+            PreparedLinuxFrame::Cpu(_)
+            | PreparedLinuxFrame::Sand(_)
+            | PreparedLinuxFrame::Nv15(_) => {}
         }
         acquire.push(
             vk::ImageMemoryBarrier::default()
@@ -1341,6 +1377,9 @@ impl LinuxFrameProducer {
                     {
                         10
                     }
+                    // Unpacked into R16 planes with the value in the top ten
+                    // bits, exactly like P010.
+                    PreparedLinuxFrame::Nv15(_) => 16,
                     _ => 8,
                 },
             };
@@ -1396,7 +1435,9 @@ impl LinuxFrameProducer {
                     .image(vk::Image::from_raw(frame.image))
                     .subresource_range(image_color_range()),
             ),
-            PreparedLinuxFrame::Cpu(_) | PreparedLinuxFrame::Sand(_) => {}
+            PreparedLinuxFrame::Cpu(_)
+            | PreparedLinuxFrame::Sand(_)
+            | PreparedLinuxFrame::Nv15(_) => {}
         }
         unsafe {
             self.device.cmd_pipeline_barrier(
@@ -2014,6 +2055,7 @@ enum DmaBufImportRoute {
     None,
     Image,
     Sand,
+    Nv15,
 }
 
 fn dmabuf_import_route(
@@ -2030,6 +2072,14 @@ fn dmabuf_import_route(
             ));
         }
         return Ok(DmaBufImportRoute::Sand);
+    }
+    if nv15::is_nv15(dmabuf) {
+        if !render.dmabuf_buffer_import_enabled {
+            return Err(Error::ImportUnsupported(
+                "NV15 DMA-BUF requires Qt Vulkan external buffer import and foreign queue ownership support".to_owned(),
+            ));
+        }
+        return Ok(DmaBufImportRoute::Nv15);
     }
     if !render.dmabuf_import_enabled {
         return Err(Error::ImportUnsupported(
@@ -2431,6 +2481,7 @@ mod tests {
                 framebuffer: vk::Framebuffer::null(),
                 cpu: None,
                 sand: None,
+                nv15: None,
                 owned_input_views: Vec::new(),
                 frame: None,
             };
@@ -3395,6 +3446,15 @@ mod tests {
         assert_eq!(
             dmabuf_import_route(&sand, render(false, true)).unwrap(),
             DmaBufImportRoute::Sand
+        );
+        let packed_ten_bit = frame(Some(layer(nv15::DRM_FORMAT_NV15)));
+        assert!(matches!(
+            dmabuf_import_route(&packed_ten_bit, render(true, false)),
+            Err(Error::ImportUnsupported(_))
+        ));
+        assert_eq!(
+            dmabuf_import_route(&packed_ten_bit, render(false, true)).unwrap(),
+            DmaBufImportRoute::Nv15
         );
         for (image, buffer) in [(false, false), (true, true)] {
             assert_eq!(

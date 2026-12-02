@@ -164,7 +164,7 @@ impl FfmpegDecoder {
             ));
         }
         if mode == FfmpegMode::V4l2Request {
-            validate_request_profile(format)?;
+            validate_request_profile(codec, format)?;
             if request_device_type().is_none() {
                 return Err(Error::unavailable(
                     Subsystem::V4l2,
@@ -485,8 +485,12 @@ impl FfmpegDecoder {
             },
         )?;
         if self.mode == FfmpegMode::V4l2Request {
-            let output =
-                retain_request_frame(decoded, self.last_timestamp_us, self.negotiated_format)?;
+            let output = retain_request_frame(
+                self.codec,
+                decoded,
+                self.last_timestamp_us,
+                self.negotiated_format,
+            )?;
             if output.format != self.configured_format {
                 self.configured_format = output.format;
                 self.pending_format_change = Some(output.format);
@@ -1136,14 +1140,59 @@ fn map_hardware_frame_to_dmabuf(
     drm_frame(mapped, timestamp_us, output_format)
 }
 
-fn validate_request_profile(format: StreamFormat) -> Result<()> {
-    if format.pixel_format != PixelFormat::Nv12 || format.color_transfer != ColorTransfer::Sdr {
+/// Request decoders present 8-bit 4:2:0 SDR, plus 10-bit 4:2:0 H.265 (SDR or
+/// HDR) where the decoder writes linear NV15, as the RK3588's rkvdec does.
+/// The capability probe only offers 10-bit when it found an NV15 capture
+/// format, so other 10-bit layouts never get negotiated.
+fn validate_request_profile(codec: VideoCodec, format: StreamFormat) -> Result<()> {
+    let eight_bit_sdr =
+        format.pixel_format == PixelFormat::Nv12 && format.color_transfer == ColorTransfer::Sdr;
+    let ten_bit_h265 = format.pixel_format == PixelFormat::P010 && codec == VideoCodec::H265;
+    if !eight_bit_sdr && !ten_bit_h265 {
         return Err(Error::unavailable(
             Subsystem::V4l2,
-            "V4L2 request decoding supports only 8-bit 4:2:0 SDR",
+            "V4L2 request decoding supports only 8-bit 4:2:0 SDR, and 10-bit 4:2:0 for H.265",
         ));
     }
     Ok(())
+}
+
+const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const DRM_FORMAT_NV15: u32 = u32::from_le_bytes(*b"NV15");
+
+/// The DRM fourcc of a request frame's first layer, read before the frame is
+/// wrapped so its pixel format can be named correctly.
+fn request_layer_format(decoded: &frame::Video) -> Option<u32> {
+    unsafe {
+        let data = (*decoded.as_ptr()).data[0];
+        if data.is_null() {
+            return None;
+        }
+        let descriptor = &*data.cast::<ffi::AVDRMFrameDescriptor>();
+        (descriptor.nb_layers > 0).then_some(descriptor.layers[0].format)
+    }
+}
+
+/// Whether a request frame's DMA-BUF is a layout the presenter can import:
+/// linear or SAND128 NV12, or linear NV15 (10-bit).
+fn presentable_request_layout(dmabuf: &crate::DmaBufFrame) -> bool {
+    let [layer] = dmabuf.layers.as_slice() else {
+        return false;
+    };
+    if layer.planes.len() != 2 {
+        return false;
+    }
+    match layer.format {
+        DRM_FORMAT_NV12 => dmabuf
+            .objects
+            .iter()
+            .all(|object| is_presentable_request_modifier(object.format_modifier)),
+        DRM_FORMAT_NV15 => dmabuf
+            .objects
+            .iter()
+            .all(|object| object.format_modifier == DRM_FORMAT_MOD_LINEAR),
+        _ => false,
+    }
 }
 
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -1153,6 +1202,7 @@ fn is_presentable_request_modifier(modifier: u64) -> bool {
 }
 
 fn retain_request_frame(
+    codec: VideoCodec,
     decoded: &frame::Video,
     fallback_timestamp_us: u64,
     metadata: StreamFormat,
@@ -1173,8 +1223,17 @@ fn retain_request_frame(
             ));
         }
     }
-    let metadata = decoded_metadata(decoded, metadata);
-    validate_request_profile(metadata)?;
+    // The decoder picks NV15 for 10-bit streams; everything else is NV12.
+    let pixel_format = if request_layer_format(decoded) == Some(DRM_FORMAT_NV15) {
+        PixelFormat::P010
+    } else {
+        PixelFormat::Nv12
+    };
+    let metadata = StreamFormat {
+        pixel_format,
+        ..decoded_metadata(decoded, metadata)
+    };
+    validate_request_profile(codec, metadata)?;
     let mut retained = frame::Video::empty();
     let result = unsafe { ffi::av_frame_ref(retained.as_mut_ptr(), decoded.as_ptr()) };
     if result < 0 {
@@ -1190,7 +1249,6 @@ fn retain_request_frame(
         StreamFormat {
             width: decoded.width(),
             height: decoded.height(),
-            pixel_format: PixelFormat::Nv12,
             ..metadata
         },
     )?;
@@ -1198,17 +1256,10 @@ fn retain_request_frame(
         .dmabuf
         .as_ref()
         .expect("DRM frame has DMA-BUF backing");
-    if dmabuf.layers.len() != 1
-        || dmabuf.layers[0].format != u32::from_le_bytes(*b"NV12")
-        || dmabuf.layers[0].planes.len() != 2
-        || dmabuf
-            .objects
-            .iter()
-            .any(|object| !is_presentable_request_modifier(object.format_modifier))
-    {
+    if !presentable_request_layout(dmabuf) {
         return Err(Error::unavailable(
             Subsystem::V4l2,
-            "request output is not linear or SAND128 NV12; tiled and 10-bit layouts are unsupported",
+            "request output is not linear or SAND128 NV12, or linear NV15; tiled and other 10-bit layouts are unsupported",
         ));
     }
     Ok(output)
@@ -2051,7 +2102,7 @@ mod tests {
     fn request_frame_retains_drm_backing_without_software_pixel_conversion() {
         let (decoded, _file) = request_frame_fixture();
         let metadata = StreamFormat::video_default(256, 144).unwrap();
-        let output = retain_request_frame(&decoded, 999, metadata).unwrap();
+        let output = retain_request_frame(VideoCodec::H265, &decoded, 999, metadata).unwrap();
         assert_eq!(output.timestamp_us, 123_456);
         assert_eq!(output.format, metadata);
         assert!(output.planes.is_empty());
@@ -2076,7 +2127,7 @@ mod tests {
             (ffmpeg::chroma::Location::TopLeft, ChromaLocation::TopLeft),
         ] {
             unsafe { (*decoded.as_mut_ptr()).chroma_location = source.into() };
-            let output = retain_request_frame(&decoded, 0, defaults).unwrap();
+            let output = retain_request_frame(VideoCodec::H265, &decoded, 0, defaults).unwrap();
             assert_eq!(output.format.chroma_location, expected);
             assert!(output.dmabuf.is_some());
             assert!(output.planes.is_empty());
@@ -2093,10 +2144,65 @@ mod tests {
             descriptor.layers[0].planes[1].offset = 256 * 144;
         }
         let metadata = StreamFormat::video_default(256, 144).unwrap();
-        let output = retain_request_frame(&decoded, 0, metadata).unwrap();
+        let output = retain_request_frame(VideoCodec::H265, &decoded, 0, metadata).unwrap();
         let dmabuf = output.dmabuf.as_ref().unwrap();
         assert_eq!(dmabuf.objects[0].format_modifier, 0);
         assert_eq!(dmabuf.layers[0].planes[1].offset, 256 * 144);
+    }
+
+    #[test]
+    fn request_frame_presents_linear_nv15_as_ten_bit_hdr_for_h265_only() {
+        let (mut decoded, _file) = request_frame_fixture();
+        unsafe {
+            let descriptor =
+                &mut *(*decoded.as_mut_ptr()).data[0].cast::<ffi::AVDRMFrameDescriptor>();
+            descriptor.objects[0].format_modifier = 0;
+            descriptor.layers[0].format = u32::from_le_bytes(*b"NV15");
+            descriptor.layers[0].planes[0].pitch = 320;
+            descriptor.layers[0].planes[1].pitch = 320;
+            descriptor.layers[0].planes[1].offset = 320 * 144;
+        }
+        let negotiated = StreamFormat {
+            pixel_format: PixelFormat::P010,
+            color_matrix: ColorMatrix::Bt2020,
+            color_transfer: ColorTransfer::Pq,
+            color_primaries: ColorPrimaries::Bt2020,
+            ..StreamFormat::video_default(256, 144).unwrap()
+        };
+        let output = retain_request_frame(VideoCodec::H265, &decoded, 0, negotiated).unwrap();
+        assert_eq!(output.format.pixel_format, PixelFormat::P010);
+        assert_eq!(output.format.color_transfer, ColorTransfer::Pq);
+        assert_eq!(output.format.color_primaries, ColorPrimaries::Bt2020);
+        assert_eq!(
+            output.dmabuf.as_ref().unwrap().layers[0].format,
+            u32::from_le_bytes(*b"NV15")
+        );
+        // A 10-bit SDR stream on the same decoder is P010 too.
+        let sdr = StreamFormat::video_default(256, 144).unwrap();
+        let output = retain_request_frame(VideoCodec::H265, &decoded, 0, sdr).unwrap();
+        assert_eq!(output.format.pixel_format, PixelFormat::P010);
+        // Only H.265 is offered 10-bit request decoding.
+        assert!(retain_request_frame(VideoCodec::H264, &decoded, 0, negotiated).is_err());
+        // NV15 must be linear to be unpacked.
+        unsafe {
+            let descriptor =
+                &mut *(*decoded.as_mut_ptr()).data[0].cast::<ffi::AVDRMFrameDescriptor>();
+            descriptor.objects[0].format_modifier = 0x0700_0000_0000_0004;
+        }
+        assert!(retain_request_frame(VideoCodec::H265, &decoded, 0, negotiated).is_err());
+    }
+
+    #[test]
+    fn request_frame_rejects_eight_bit_output_for_an_hdr_stream() {
+        let (decoded, _file) = request_frame_fixture();
+        let negotiated = StreamFormat {
+            pixel_format: PixelFormat::P010,
+            color_matrix: ColorMatrix::Bt2020,
+            color_transfer: ColorTransfer::Pq,
+            color_primaries: ColorPrimaries::Bt2020,
+            ..StreamFormat::video_default(256, 144).unwrap()
+        };
+        assert!(retain_request_frame(VideoCodec::H265, &decoded, 0, negotiated).is_err());
     }
 
     #[test]
@@ -2105,7 +2211,7 @@ mod tests {
         let (mut decoded, _file) = request_frame_fixture();
         unsafe { (*decoded.as_mut_ptr()).flags |= ffi::AV_FRAME_FLAG_CORRUPT };
         assert!(matches!(
-            retain_request_frame(&decoded, 0, metadata),
+            retain_request_frame(VideoCodec::H265, &decoded, 0, metadata),
             Err(Error::ReferenceLost {
                 subsystem: Subsystem::V4l2,
                 ..
@@ -2115,23 +2221,23 @@ mod tests {
             (*decoded.as_mut_ptr()).flags = 0;
             (*decoded.as_mut_ptr()).crop_left = 2;
         }
-        assert!(retain_request_frame(&decoded, 0, metadata).is_err());
+        assert!(retain_request_frame(VideoCodec::H265, &decoded, 0, metadata).is_err());
         unsafe {
             (*decoded.as_mut_ptr()).crop_left = 0;
             let descriptor =
                 &mut *(*decoded.as_mut_ptr()).data[0].cast::<ffi::AVDRMFrameDescriptor>();
             descriptor.layers[0].format = u32::from_le_bytes(*b"P030");
         }
-        assert!(retain_request_frame(&decoded, 0, metadata).is_err());
+        assert!(retain_request_frame(VideoCodec::H265, &decoded, 0, metadata).is_err());
         unsafe {
             let descriptor =
                 &mut *(*decoded.as_mut_ptr()).data[0].cast::<ffi::AVDRMFrameDescriptor>();
             descriptor.layers[0].format = u32::from_le_bytes(*b"NV12");
             descriptor.objects[0].format_modifier = 0x0900_0000_0000_0001;
         }
-        assert!(retain_request_frame(&decoded, 0, metadata).is_err());
+        assert!(retain_request_frame(VideoCodec::H265, &decoded, 0, metadata).is_err());
         decoded.set_format(Pixel::NV12);
-        assert!(retain_request_frame(&decoded, 0, metadata).is_err());
+        assert!(retain_request_frame(VideoCodec::H265, &decoded, 0, metadata).is_err());
     }
 
     #[test]
@@ -2154,6 +2260,7 @@ mod tests {
             assert_eq!((*decoded.as_ptr()).crop_bottom, 0);
         }
         let output = retain_request_frame(
+            VideoCodec::H265,
             &decoded,
             0,
             StreamFormat::video_default(1920, 1080).unwrap(),
@@ -2167,21 +2274,76 @@ mod tests {
     }
 
     #[test]
-    fn request_decode_rejects_ten_bit_and_hdr_before_device_probe() {
+    fn request_decode_accepts_ten_bit_only_for_h265_before_device_probe() {
         let mut format = StreamFormat::video_default(256, 144).unwrap();
-        assert!(validate_request_profile(format).is_ok());
         for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
-            format.pixel_format = PixelFormat::P010;
+            format.pixel_format = PixelFormat::Nv12;
             format.color_transfer = ColorTransfer::Sdr;
-            let error = FfmpegDecoder::open(codec, format, FfmpegMode::V4l2Request)
-                .err()
-                .expect("10-bit request decode must be rejected");
-            assert!(error.to_string().contains("8-bit 4:2:0 SDR"), "{error}");
+            assert!(validate_request_profile(codec, format).is_ok());
+            format.pixel_format = PixelFormat::P010;
+            for transfer in [ColorTransfer::Sdr, ColorTransfer::Pq, ColorTransfer::Hlg] {
+                format.color_transfer = transfer;
+                if codec == VideoCodec::H265 {
+                    assert!(validate_request_profile(codec, format).is_ok());
+                } else {
+                    let error = FfmpegDecoder::open(codec, format, FfmpegMode::V4l2Request)
+                        .err()
+                        .expect("10-bit request decode must be rejected outside H.265");
+                    assert!(error.to_string().contains("8-bit 4:2:0 SDR"), "{error}");
+                }
+            }
+            // 8-bit HDR is never valid, whatever the codec.
             format.pixel_format = PixelFormat::Nv12;
             format.color_transfer = ColorTransfer::Pq;
-            assert!(validate_request_profile(format).is_err());
+            assert!(validate_request_profile(codec, format).is_err());
             assert!(FfmpegDecoder::open(codec, format, FfmpegMode::V4l2Request).is_err());
         }
+    }
+
+    #[test]
+    fn request_frames_present_linear_nv15_but_not_other_ten_bit_layouts() {
+        let frame = |format: u32, modifier: u64| {
+            crate::DmaBufFrame::new(
+                vec![crate::DmaBufObject {
+                    fd: 0,
+                    size: 1 << 20,
+                    format_modifier: modifier,
+                }],
+                vec![crate::DmaBufLayer {
+                    format,
+                    planes: vec![
+                        crate::DmaBufPlane {
+                            object_index: 0,
+                            offset: 0,
+                            pitch: 640,
+                        },
+                        crate::DmaBufPlane {
+                            object_index: 0,
+                            offset: 640 * 360,
+                            pitch: 640,
+                        },
+                    ],
+                }],
+                std::sync::Arc::new(()),
+            )
+        };
+        let sand128 = 0x0700_0000_0000_0004;
+        assert!(presentable_request_layout(&frame(DRM_FORMAT_NV12, 0)));
+        assert!(presentable_request_layout(&frame(DRM_FORMAT_NV12, sand128)));
+        assert!(presentable_request_layout(&frame(DRM_FORMAT_NV15, 0)));
+        // NV15 in any tiled or compressed layout cannot be unpacked.
+        assert!(!presentable_request_layout(&frame(
+            DRM_FORMAT_NV15,
+            sand128
+        )));
+        assert!(!presentable_request_layout(&frame(
+            u32::from_le_bytes(*b"P030"),
+            sand128
+        )));
+        assert!(!presentable_request_layout(&frame(
+            u32::from_le_bytes(*b"P010"),
+            0
+        )));
     }
 
     #[test]

@@ -196,6 +196,14 @@ pub(crate) fn embedded_video_backends_with_config(
                 } else {
                     Vec::new()
                 };
+                // V4L2 request decoders report 10-bit themselves, when they
+                // can write linear NV15 for the presenter to unpack.
+                if backend.backend == "v4l2" && codec.available {
+                    if let Some(reported) = codec.color_qualities.as_ref().filter(|c| !c.is_empty())
+                    {
+                        colors = reported.clone();
+                    }
+                }
                 if backend.backend == "vaapi" {
                     let profile = match codec.codec {
                         "h265" => opennow_streamer_platform_linux::VideoCodec::H265,
@@ -231,7 +239,7 @@ pub(crate) fn embedded_video_backends_with_config(
                     .filter(|color| {
                         backend.available
                             && codec.available
-                            && matches!(backend.backend, "vulkan" | "vaapi")
+                            && matches!(backend.backend, "vulkan" | "vaapi" | "v4l2")
                             && matches!(codec.codec, "h265" | "av1")
                             && color.starts_with("10bit_")
                     })
@@ -240,7 +248,7 @@ pub(crate) fn embedded_video_backends_with_config(
             codec.hdr_supported = Some(
                 backend.available
                     && codec.available
-                    && matches!(backend.backend, "vulkan" | "vaapi")
+                    && matches!(backend.backend, "vulkan" | "vaapi" | "v4l2")
                     && matches!(codec.codec, "h265" | "av1")
                     && codec
                         .color_qualities
@@ -1029,7 +1037,7 @@ mod tests {
                     Some(
                         backend.available
                             && codec.available
-                            && matches!(backend.backend, "vulkan" | "vaapi")
+                            && matches!(backend.backend, "vulkan" | "vaapi" | "v4l2")
                             && matches!(codec.codec, "h265" | "av1")
                             && codec
                                 .color_qualities

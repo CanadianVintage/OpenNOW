@@ -1,0 +1,55 @@
+#version 450
+
+// Unpacks one plane of a DRM_FORMAT_NV15 frame (the RK3588 decoder's 10-bit
+// output) into P010 layout: every 10-bit sample becomes a 16-bit word with the
+// value in its top ten bits.
+//
+// NV15 packs four samples into five bytes, little endian, low bits first:
+// byte group [39:0] = s3:s2:s1:s0. In the chroma plane the samples alternate
+// Cb, Cr, so each group holds two Cb/Cr pairs; P010 keeps the same order.
+//
+// Each invocation converts one five-byte group (four samples) of one row.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Source {
+    uint source_words[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer Destination {
+    uint destination_words[];
+};
+
+layout(push_constant) uniform Plane {
+    uint source_offset;      // bytes
+    uint source_pitch;       // bytes
+    uint destination_offset; // bytes, multiple of 8
+    uint destination_pitch;  // bytes, multiple of 8
+    uint groups_per_row;
+    uint rows;
+} plane;
+
+uint source_byte(uint address) {
+    return (source_words[address >> 2] >> ((address & 3u) * 8u)) & 0xffu;
+}
+
+void main() {
+    uint group = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (group >= plane.groups_per_row || row >= plane.rows) {
+        return;
+    }
+    uint address = plane.source_offset + row * plane.source_pitch + group * 5u;
+    uint low = source_byte(address)
+        | (source_byte(address + 1u) << 8)
+        | (source_byte(address + 2u) << 16)
+        | (source_byte(address + 3u) << 24);
+    uint high = source_byte(address + 4u);
+    uint s0 = low & 0x3ffu;
+    uint s1 = (low >> 10) & 0x3ffu;
+    uint s2 = (low >> 20) & 0x3ffu;
+    uint s3 = ((low >> 30) | (high << 2)) & 0x3ffu;
+    uint word = (plane.destination_offset + row * plane.destination_pitch + group * 8u) >> 2;
+    destination_words[word] = (s0 << 6) | (s1 << 22);
+    destination_words[word + 1u] = (s2 << 6) | (s3 << 22);
+}
