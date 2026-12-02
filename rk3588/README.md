@@ -1,18 +1,20 @@
-# OpenNOW box for the Orange Pi 5 (RK3588S)
+# OpenNOW box for the Orange Pi 5 Max (RK3588)
 
-A small GeForce NOW box: an Orange Pi 5 that boots straight into OpenNOW's
-controller-friendly TV interface. The 4GB model is enough; OpenNOW needs well
-under that.
+A small GeForce NOW box: an Orange Pi 5 Max that boots straight into OpenNOW's
+controller-friendly TV interface. The 4GB or 6GB model is enough; OpenNOW
+needs well under that. The 5 Max has the full RK3588, two HDMI 2.1 ports,
+2.5 Gb Ethernet and four USB-A ports. The original Orange Pi 5 still builds
+too (see [Other boards](#other-boards)).
 
 ## Get the SD card image
 
 1. Open the repository's **Actions** tab and pick **RK3588 SD card image**.
 2. Open the newest green run and download **opennow-box-image**.
-3. Unzip the download. Inside is `opennow-box-orangepi5-<version>.img.xz`
+3. Unzip the download. Inside is `opennow-box-orangepi5-max-<version>.img.xz`
    and its `.sha256` checksum.
 
 The same run also builds **opennow-box-image-vendor**
-(`opennow-box-orangepi5-vendor-<version>.img.xz`), the experimental 4K120
+(`opennow-box-orangepi5-max-vendor-<version>.img.xz`), the experimental 4K120
 image described in [4K120 image](#4k120-image-rockchips-kernel).
 
 The image is rebuilt automatically after every successful ARM64 build on `main`.
@@ -22,10 +24,14 @@ You can also start a build by hand with **Run workflow**.
 
 1. Write the `.img.xz` file to a microSD card (16GB or larger) with
    [balenaEtcher](https://etcher.balena.io). You don't need to unzip the `.xz`.
-2. Put the card in the Orange Pi, connect HDMI to one of the TV's HDMI 2.1
-   ports, plug in Ethernet and the 8BitDo receivers, then connect a 5V 4A USB-C
-   power supply. The board has three USB-A ports; a fourth receiver needs a
-   USB-C to USB-A adapter in the USB-C port.
+2. Put the card in the Orange Pi. Connect the board's **HDMI0** port to one of
+   the TV's HDMI 2.1 ports. Both board ports are HDMI 2.1, but only HDMI0 is
+   wired to the RK3588 video output that can drive 4K120; HDMI1 stops at 4K60.
+   If you can't tell the two apart, use either one and run `opennow-check`
+   (below): it says which port the TV is on. Plug in
+   Ethernet and up to four 8BitDo receivers (the board has four USB-A ports),
+   then connect a 5V 5A USB-C power supply. The 5 Max needs 5A; a weaker
+   supply can make it reset under load.
 3. The first boot takes a few minutes while the system expands to fill the card.
    OpenNOW then opens full screen. Sign in to GeForce NOW once and you're set.
 
@@ -61,7 +67,8 @@ It takes under a minute, changes nothing, and reports:
 - **Video decoders**: which of H.264, H.265 and AV1 OpenNOW can decode in
   hardware, and whether H.265 does 10-bit HDR. On the vendor image it also
   checks for Rockchip's MPP decoder service.
-- **HDMI and the TV**: the modes the driver offers (a pass or warning each for
+- **HDMI and the TV**: which board port the TV is on (it warns if that's
+  HDMI1 rather than HDMI0), the modes the driver offers (a pass or warning each for
   4K60, 1440p120 and 4K120), what the TV's EDID says about HDMI 2.1 FRL, HDR10,
   BT.2020 colour and its VRR range, and whether the kernel has the HDR and VRR
   display properties.
@@ -102,8 +109,10 @@ HDMI format setting for that input.
 | `60-rockchip-media.rules` | On the vendor kernel, lets OpenNOW use the MPP video decoder |
 | `opennow-check` | The arrival-day hardware report (see above), with `edid-decode` and `modetest` for its raw details |
 
-Armbian's "current" kernel is still Linux 6.x, so the build switches the image
-to Armbian's "edge" kernel. Linux 7.0 added the RK3588's H.265 decoder, which can
+Armbian publishes the Orange Pi 5 Max with its "edge" kernel (and "vendor"),
+so the build starts from that image and replaces the kernel with the patched
+edge build. For boards that also have a "current" image (still Linux 6.x, like
+the Orange Pi 5), the build starts from it and switches to "edge". Linux 7.0 added the RK3588's H.265 decoder, which can
 handle 4K120 streams (the AV1 decoder stops at 4K60). To build with the
 "current" kernel instead, run the build with `KERNEL_BRANCH=current`.
 
@@ -145,8 +154,12 @@ vendor image is the main image built with `KERNEL_BRANCH=vendor`, which:
 - needs no HDR patch: the vendor HDMI driver already has the Colorspace
   setting.
 
-4K120 is H.265 only (the AV1 decoder stops at 4K60), and it needs one of the
-TV's HDMI 2.1 ports. This image is untested on a real board so far.
+On the Orange Pi 5 Max the vendor image starts from Armbian's own vendor
+image, so the boot loader and kernel come as a matched pair.
+
+4K120 is H.265 only (the AV1 decoder stops at 4K60), and it needs the board's
+HDMI0 port and one of the TV's HDMI 2.1 ports. This image is untested on a
+real board so far.
 
 The image build lives in `rk3588/image/`. `build-kernel.sh` builds the patched
 kernel, `build-sway.sh` builds sway, `build-mpp.sh` builds Rockchip's MPP
@@ -177,7 +190,9 @@ chip or the 8BitDo receivers. Those need the board. The files are in
 
 ## Other boards
 
-The image targets the Orange Pi 5 by default. Any RK3588 or RK3588S board that
-Armbian publishes a Debian trixie "current" minimal image for should work: run
-the **RK3588 SD card image** workflow by hand and set **board** to its Armbian
-name (for example `orangepi5-plus`), or pass `BOARD=<name>` to `build-image.sh`.
+The image targets the Orange Pi 5 Max by default. Any RK3588 or RK3588S board
+that Armbian publishes a Debian trixie minimal image for should work: run the
+**RK3588 SD card image** workflow by hand and set **board** to its Armbian
+name, or pass `BOARD=<name>` to `build-image.sh`. For the original Orange Pi 5,
+use `orangepi5`: connect it with a 5V 4A supply, and use a USB-C to USB-A
+adapter for a fourth receiver, since it has three USB-A ports.

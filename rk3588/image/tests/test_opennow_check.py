@@ -156,6 +156,41 @@ class ModetestTests(unittest.TestCase):
         self.assertEqual(conns[1]["modes"], [])
 
 
+ENCODERS = """\
+Encoders:
+id\tcrtc\ttype\tpossible crtcs\tpossible clones\t
+214\t71\tTMDS\t0x00000001\t0x00000001
+217\t0\tTMDS\t0x00000002\t0x00000002
+
+"""
+
+
+class BoardPortTests(unittest.TestCase):
+    def test_encoders_and_connector_encoders(self):
+        conns = check.parse_modetest(ENCODERS + MODETEST)
+        self.assertEqual([c["encoders"] for c in conns], [[214], [217]])
+        self.assertEqual(check.parse_encoders(ENCODERS + MODETEST), {214: 0x1, 217: 0x2})
+
+    def test_port_from_video_port(self):
+        encoders = check.parse_encoders(ENCODERS)
+        missing = os.path.join(HERE, "no-such-connector")
+        self.assertEqual(check.board_port(missing, [214], encoders), "HDMI0")
+        self.assertEqual(check.board_port(missing, [217], encoders), "HDMI1")
+        self.assertIsNone(check.board_port(missing, [], encoders))
+        self.assertIsNone(check.board_port(missing, [214], {214: 0x3}))
+
+    def test_port_from_ddc_bus(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            bus = os.path.join(tmp, "devices", "platform", "fdea0000.hdmi", "i2c-7")
+            os.makedirs(bus)
+            conn = os.path.join(tmp, "card0-HDMI-A-2")
+            os.makedirs(conn)
+            os.symlink(bus, os.path.join(conn, "ddc"))
+            # The DDC bus wins over the encoder's video ports.
+            self.assertEqual(check.board_port(conn, [214], check.parse_encoders(ENCODERS)), "HDMI1")
+
+
 class InputTests(unittest.TestCase):
     def test_joysticks(self):
         devs = check.parse_input_devices(INPUT_DEVICES)
@@ -165,10 +200,10 @@ class InputTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
-    def verdicts(self, vendor, kernel_modes, props, codecs):
+    def verdicts(self, vendor, kernel_modes, props, codecs, port="HDMI0"):
         conn = check.parse_modetest(MODETEST)[0]
         tv = {"name": "HDMI-A-1", "status": "connected", "edid": check.parse_edid(tv_edid()),
-              "kernel_modes": kernel_modes, "props": props if props is not None else conn["props"]}
+              "kernel_modes": kernel_modes, "props": props if props is not None else conn["props"], "port": port}
         r = check.Report(False)
         state = {"vendor_kernel": vendor, "codecs": codecs, "renderer": "vulkan"}
         original = check.find_hdmi
@@ -191,6 +226,7 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(v["4K60 output"][0], check.OK)
         self.assertEqual(v["1440p120 output"][0], check.OK)
         self.assertEqual(v["4K120 output"], (check.WARN, "needs the vendor (4K120) image"))
+        self.assertEqual(v["Board HDMI port"][0], check.OK)
         self.assertEqual(v["HDR10"][0], check.OK)
         self.assertEqual(v["VRR"][0], check.INFO)
         self.assertEqual(v["Surround audio"][0], check.OK)
@@ -208,6 +244,13 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(v["VRR"][0], check.OK)
         self.assertEqual(v["AV1 hardware decode"][0], check.WARN)
         self.assertEqual(v["H.264 hardware decode"][0], check.FAIL)
+
+    def test_vendor_image_on_hdmi1(self):
+        modes = [(3840, 2160, 60.0), (2560, 1440, 120.0)]
+        codecs = {"h265": {"available": True, "hdr": True, "backends": ["mpp"]}}
+        v, r = self.verdicts(True, modes, {}, codecs, port="HDMI1")
+        self.assertEqual(v["Board HDMI port"][0], check.WARN)
+        self.assertIn("move the cable to HDMI0", v["4K120 output"][1])
 
     def test_no_modes_known(self):
         v, r = self.verdicts(False, [], {}, {})
