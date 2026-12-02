@@ -14,7 +14,7 @@ sleep "$settle"
   echo "board_kernel: $(ls /lib/modules | grep -v -- '-arm64$' | sort -V | tail -n 1)"
   echo "kiosk_state: $(systemctl is-active opennow-kiosk.service)"
   echo "sway_running: $(pgrep -u gfn -x sway >/dev/null && echo yes || echo no)"
-  echo "opennow_running: $(pgrep -u gfn -x opennow-qt >/dev/null && echo yes || echo no)"
+  echo "opennow_running: $(pgrep -u gfn -f '^/opt/opennow/' >/dev/null && echo yes || echo no)"
   echo "visl_loaded: $(lsmod | grep -q '^visl ' && echo yes || echo no)"
   echo "--- kiosk user processes ---"
   ps -u gfn -o pid,ppid,stat,etime,args 2>&1 | cut -c1-200
