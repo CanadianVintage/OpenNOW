@@ -37,6 +37,9 @@ sleep "$settle"
   else
     echo "screenshot: failed"
   fi
+  echo "--- arrival-day check (opennow-check) ---"
+  timeout 180 /usr/local/sbin/opennow-check --no-color
+  echo "opennow_check_status: $?"
   echo "--- failed units ---"
   systemctl --failed --no-legend --plain
   echo "--- kiosk journal ---"

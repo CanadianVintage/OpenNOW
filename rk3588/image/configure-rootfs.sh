@@ -4,10 +4,13 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
+# python3, edid-decode and libdrm-tests (modetest) are for opennow-check, the
+# arrival-day hardware report in /usr/local/sbin.
 apt-get install -y --no-install-recommends \
   libegl1 libgles2 libgl1-mesa-dri mesa-vulkan-drivers \
   pipewire pipewire-pulse pipewire-alsa wireplumber \
   fonts-dejavu-core \
+  python3 edid-decode libdrm-tests \
   /tmp/opennow.deb
 
 # The kiosk compositor: sway 1.12 with HDR, built by build-sway.sh (Debian

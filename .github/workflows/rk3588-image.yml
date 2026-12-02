@@ -44,6 +44,17 @@ env:
   MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
 
 jobs:
+  check-tool:
+    name: Test opennow-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the arrival-day check's unit tests
+        run: python3 -m unittest discover -v -s rk3588/image/tests
+
   kernel:
     name: Build patched edge kernel
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
@@ -152,7 +163,7 @@ jobs:
     # edge: Armbian's mainline kernel with the HDR patch (the default image).
     # vendor: Rockchip's own kernel, which has HDMI 2.1 for 4K120.
     name: Build Orange Pi image (${{ matrix.kernel }} kernel)
-    needs: [kernel, sway, mpp]
+    needs: [check-tool, kernel, sway, mpp]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:

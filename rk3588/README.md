@@ -48,6 +48,40 @@ Useful commands once logged in:
 - `journalctl -u opennow-kiosk -b` shows OpenNOW's log for this boot
 - Edit `/etc/default/opennow-kiosk` to change OpenNOW's start-up options
 
+## Arrival-day check
+
+The first time the box boots on the TV, log in over SSH (above) and run:
+
+```
+opennow-check
+```
+
+It takes under a minute, changes nothing, and reports:
+
+- **Video decoders**: which of H.264, H.265 and AV1 OpenNOW can decode in
+  hardware, and whether H.265 does 10-bit HDR. On the vendor image it also
+  checks for Rockchip's MPP decoder service.
+- **HDMI and the TV**: the modes the driver offers (a pass or warning each for
+  4K60, 1440p120 and 4K120), what the TV's EDID says about HDMI 2.1 FRL, HDR10,
+  BT.2020 colour and its VRR range, and whether the kernel has the HDR and VRR
+  display properties.
+- **Kiosk and GPU**: that the kiosk is running, that the open Panthor GPU
+  driver is loaded, and whether sway kept the Vulkan renderer (needed for HDR).
+- **Network**: the Ethernet link speed and a DNS lookup of GeForce NOW.
+- **Audio**: the HDMI sound card and how many PCM channels the TV accepts
+  (GeForce NOW sends at most 7.1 PCM).
+- **Controllers**: 8BitDo receivers and every game controller Linux sees.
+
+It ends with a short summary. A copy, with the raw details behind it (the TV's
+EDID decoded, the display connector properties, the decoder probe and the
+relevant kernel log lines), is saved in `/var/log/opennow-check/`. The last
+lines of the output show the `scp` command to copy it off the box.
+
+Run it on both images if you try the 4K120 one: the HDMI section shows whether
+Rockchip's kernel offers 4K120 on your TV. If no HDMI 2.1 FRL shows up for the
+TV, move the cable to one of the TV's HDMI 2.1 ports and turn on its enhanced
+HDMI format setting for that input.
+
 ## What's in the image
 
 | Part | What it does |
@@ -60,6 +94,7 @@ Useful commands once logged in:
 | `opennow-kiosk.service` | Logs in the locked-down `gfn` user on the TV and runs OpenNOW, restarting it if it closes |
 | `70-8bitdo.rules` | Gives OpenNOW full access to 8BitDo controllers and receivers |
 | `60-rockchip-media.rules` | On the vendor kernel, lets OpenNOW use the MPP video decoder |
+| `opennow-check` | The arrival-day hardware report (see above), with `edid-decode` and `modetest` for its raw details |
 
 Armbian's "current" kernel is still Linux 6.x, so the build switches the image
 to Armbian's "edge" kernel. Linux 7.0 added the RK3588's H.265 decoder, which can
@@ -127,6 +162,8 @@ patterns), so the test checks that:
 
 - the kiosk service starts, and `sway` and OpenNOW are running
 - OpenNOW finds a V4L2 request AV1 decoder
+- `opennow-check` runs to the end (its hardware checks fail in the VM, which
+  is expected)
 
 It can't test the real AV1 decoder, the Mali GPU, HDMI 2.1 output, the Ethernet
 chip or the 8BitDo receivers. Those need the board. The files are in

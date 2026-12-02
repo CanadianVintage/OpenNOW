@@ -45,6 +45,11 @@ def main():
     else:
         av1_detail = ("decoder found; unusable only because: " if av1_ok else "decoder not found: ") + reason
 
+    check_status = field(report, "opennow_check_status")
+    check_ran = check_status in ("0", "1") and "== Summary ==" in report \
+        and not re.search(r"check_\w+ crashed|Summary crashed", report)
+    check_detail = f"exit status {check_status or 'missing'}" + ("" if check_ran else "; see the serial log")
+
     checks = [
         ("Boot report written", bool(report), "the VM reached the report service"),
         ("Kiosk service active", field(report, "kiosk_state") == "active", field(report, "kiosk_state") or "no report"),
@@ -53,6 +58,9 @@ def main():
         ("Screenshot taken", field(report, "screenshot") == "saved", field(report, "screenshot") or "no report"),
         ("Fake AV1 decoder (visl) loaded", field(report, "visl_loaded") == "yes", field(report, "visl_loaded") or "no report"),
         ("OpenNOW finds the V4L2 request AV1 decoder", av1_ok, av1_detail),
+        # The VM has no HDMI or real decoders, so failed hardware checks are
+        # expected (status 1); status 2 or no summary means the tool broke.
+        ("Arrival-day check (opennow-check) runs", check_ran, check_detail),
     ]
 
     lines = ["## Virtual boot test", "", "| Check | Result | Detail |", "| --- | --- | --- |"]
