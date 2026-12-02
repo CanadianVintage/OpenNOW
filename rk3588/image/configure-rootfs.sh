@@ -81,6 +81,19 @@ ls -l /boot
 for f in Image uInitrd dtb; do
   [[ -e "/boot/$f" ]] || { echo "/boot/$f is missing after the kernel switch" >&2; exit 1; }
 done
+# The boot loader loads the board's device tree from /boot/dtb: the one named
+# in armbianEnv.txt, or (with mainline U-Boot, as on the Orange Pi 5 Max's edge
+# image) the one built into U-Boot. Make sure the installed kernel ships it.
+case "$BOARD" in
+  orangepi5-max) board_dtb=rockchip/rk3588-orangepi-5-max.dtb ;;
+  orangepi5) board_dtb=rockchip/rk3588s-orangepi-5.dtb ;;
+  *) board_dtb="" ;;
+esac
+env_dtb=$(sed -n 's/^fdtfile=//p' /boot/armbianEnv.txt 2>/dev/null | head -n 1)
+for dtb in $board_dtb $env_dtb; do
+  [[ -e "/boot/dtb/$dtb" ]] || { echo "The $kernel_branch kernel has no device tree $dtb for $BOARD" >&2; exit 1; }
+  echo "Device tree: /boot/dtb/$dtb"
+done
 if [[ "$kernel_branch" == edge ]] && ! printf '7.0\n%s\n' "$kernel_release" | sort -C -V; then
   echo "The edge kernel ($kernel_release) is older than 7.0" >&2
   exit 1

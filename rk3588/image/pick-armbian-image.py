@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Print download URLs, best first and one per line, for the newest Armbian
-image for a board that is Debian trixie, mainline "current" kernel, minimal
-variant.
+image for a board that is Debian trixie, minimal variant, on one of the given
+kernel branches.
 
-Usage: pick-armbian-image.py <all-images.json> [board]
-The board is Armbian's board name, such as orangepi5 (the default) or
-orangepi5-plus.
+Usage: pick-armbian-image.py <all-images.json> [board] [branches]
+The board is Armbian's board name, such as orangepi5-max (the default),
+orangepi5 or orangepi5-plus. branches is a comma-separated list in order of
+preference (default "current"): the first branch that has an image wins. Some
+boards, the Orange Pi 5 Max among them, only get "edge" and "vendor" images.
 
 Reads Armbian's all-images.json. Matches on the image file name so it does not
 depend on the exact JSON field names, which Armbian has changed over time. The
@@ -17,13 +19,20 @@ import json
 import re
 import sys
 
-BOARD = sys.argv[2] if len(sys.argv) > 2 else "orangepi5"
-# Armbian capitalises the board name in file names (Orangepi5, Orangepi5-plus).
-# The underscores on both sides keep orangepi5 from matching orangepi5-plus.
-PATTERN = re.compile(
-    rf"Armbian_(?P<version>[0-9][0-9.]*)_{re.escape(BOARD)}_trixie_current_[0-9.]+_minimal\.img\.xz$",
-    re.IGNORECASE,
-)
+BOARD = sys.argv[2] if len(sys.argv) > 2 else "orangepi5-max"
+BRANCHES = [b for b in (sys.argv[3] if len(sys.argv) > 3 else "current").split(",") if b]
+
+
+def pattern(branch):
+    # Armbian capitalises the board name in file names (Orangepi5, Orangepi5-max).
+    # The underscores on both sides keep orangepi5 from matching orangepi5-max.
+    return re.compile(
+        rf"Armbian_(?P<version>[0-9][0-9.]*)_{re.escape(BOARD)}_trixie_{re.escape(branch)}_[0-9.]+_minimal\.img\.xz$",
+        re.IGNORECASE,
+    )
+
+
+PATTERN = pattern(BRANCHES[0])
 
 
 def entries(node):
@@ -56,11 +65,18 @@ def candidates(entry):
 
 
 def main():
+    global PATTERN
     with open(sys.argv[1], encoding="utf-8") as handle:
         data = json.load(handle)
-    found = list(entries(data))
+    found = []
+    for branch in BRANCHES:
+        PATTERN = pattern(branch)
+        found = list(entries(data))
+        if found:
+            print(f"Using the trixie/{branch}/minimal {BOARD} image", file=sys.stderr)
+            break
+        print(f"No trixie/{branch}/minimal {BOARD} image in all-images.json", file=sys.stderr)
     if not found:
-        print(f"No trixie/current/minimal {BOARD} image in all-images.json", file=sys.stderr)
         sys.exit(1)
     newest = max(found, key=version_key)
     print("Selected Armbian entry:\n" + json.dumps(newest, indent=2), file=sys.stderr)

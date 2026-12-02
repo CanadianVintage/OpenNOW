@@ -1,6 +1,6 @@
 name: RK3588 SD card image
 
-# Builds a ready-to-flash SD card image for the Orange Pi 5 that boots
+# Builds a ready-to-flash SD card image for the Orange Pi 5 Max that boots
 # straight into OpenNOW. It uses the OpenNOW .deb from the newest successful
 # "RK3588 ARM64 build and test" run on main.
 
@@ -8,13 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       armbian_url:
-        description: Armbian .img.xz URL to start from (leave empty for the newest trixie/current minimal)
+        description: Armbian .img.xz URL to start from (leave empty for the newest trixie minimal)
         type: string
         default: ""
       board:
-        description: Armbian board name to build for
+        description: Armbian board name to build for (orangepi5-max, or orangepi5 for the Orange Pi 5)
         type: string
-        default: orangepi5
+        default: orangepi5-max
   workflow_run:
     workflows: ["RK3588 ARM64 build and test"]
     types: [completed]
@@ -70,7 +70,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/kernel
-          key: rk3588-kernel-${{ inputs.board || 'orangepi5' }}-${{ env.ARMBIAN_BUILD_REF }}-${{ hashFiles('rk3588/image/kernel/**', 'rk3588/image/build-kernel.sh') }}
+          key: rk3588-kernel-${{ inputs.board || 'orangepi5-max' }}-${{ env.ARMBIAN_BUILD_REF }}-${{ hashFiles('rk3588/image/kernel/**', 'rk3588/image/build-kernel.sh') }}
 
       - name: Free disk space for the kernel build
         if: steps.cache.outputs.cache-hit != 'true'
@@ -81,7 +81,7 @@ jobs:
       - name: Build kernel with Armbian's framework
         if: steps.cache.outputs.cache-hit != 'true'
         env:
-          BOARD: ${{ inputs.board || 'orangepi5' }}
+          BOARD: ${{ inputs.board || 'orangepi5-max' }}
           WORK_DIR: ${{ runner.temp }}/armbian
         run: |
           mkdir -p "$WORK_DIR"
@@ -228,7 +228,7 @@ jobs:
       - name: Build image
         env:
           ARMBIAN_URL: ${{ inputs.armbian_url }}
-          BOARD: ${{ inputs.board || 'orangepi5' }}
+          BOARD: ${{ inputs.board || 'orangepi5-max' }}
           KERNEL_BRANCH: ${{ matrix.kernel }}
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)

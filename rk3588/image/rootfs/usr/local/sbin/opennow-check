@@ -195,7 +195,9 @@ def parse_modetest(text):
             continue
         m = re.match(r"^(\d+)\s+(\d+)\s+(connected|disconnected|unknown)\s+(\S+)", line)
         if m:
-            current = {"id": int(m.group(1)), "status": m.group(3), "name": m.group(4), "modes": [], "props": {}}
+            enc = re.search(r"\t(\d+(?:,\s*\d+)*)\s*$", line)
+            current = {"id": int(m.group(1)), "status": m.group(3), "name": m.group(4), "modes": [], "props": {},
+                       "encoders": [int(e) for e in re.findall(r"\d+", enc.group(1))] if enc else []}
             connectors.append(current)
             prop = None
             continue
@@ -215,6 +217,47 @@ def parse_modetest(text):
         if m and prop:
             current["props"][prop] = m.group(1).strip() or "blob"
     return connectors
+
+
+def parse_encoders(text):
+    """modetest -e: encoder id -> bit mask of the CRTCs (display controller video ports) it can use."""
+    encoders, inside = {}, False
+    for line in text.splitlines():
+        if line.startswith("Encoders:"):
+            inside = True
+            continue
+        if line.startswith(("Connectors:", "CRTCs:", "Planes:", "Frame buffers:")):
+            inside = False
+            continue
+        m = re.match(r"^(\d+)\s+\d+\s+\S+\s+0x([0-9a-fA-F]+)\s", line) if inside else None
+        if m:
+            encoders[int(m.group(1))] = int(m.group(2), 16)
+    return encoders
+
+
+# The RK3588's two HDMI transmitters, by register address. HDMI0 is wired to
+# the display controller's first video port (VP0), the only one that drives
+# 4K120 and 8K; HDMI1 uses VP1, which stops at 4K60. On the Orange Pi 5 Max
+# both connectors are HDMI 2.1, but the TV belongs on HDMI0.
+HDMI_TX = {"fde80000": "HDMI0", "fdea0000": "HDMI1"}
+
+
+def board_port(conn_path, encoder_ids=(), encoders=None):
+    """Name the board's HDMI port (HDMI0/HDMI1) behind a DRM connector, or None."""
+    # The connector's DDC (EDID) bus belongs to its HDMI transmitter.
+    ddc = os.path.realpath(os.path.join(conn_path, "ddc")) if os.path.exists(os.path.join(conn_path, "ddc")) else ""
+    for addr, port in HDMI_TX.items():
+        if addr in ddc:
+            return port
+    # Otherwise go by the video ports its encoder may use: VP0 alone is HDMI0's.
+    masks = {(encoders or {}).get(e) for e in encoder_ids} - {None}
+    if len(masks) == 1:
+        mask = masks.pop()
+        if mask == 0x1:
+            return "HDMI0"
+        if mask and not mask & 0x1:
+            return "HDMI1"
+    return None
 
 
 def has_mode(modes, w, h, hz):
@@ -457,14 +500,15 @@ def check_decoders(r, state):
 
 def find_hdmi(r, state):
     """Collect what the kernel and the TV report for each HDMI connector."""
-    res = run(["modetest", "-M", "rockchip", "-c"], timeout=30)
+    res = run(["modetest", "-M", "rockchip", "-e", "-c"], timeout=30)
     if not res or res[0] != 0 or "Connectors:" not in res[1]:
-        res = run(["modetest", "-c"], timeout=30) or res
+        res = run(["modetest", "-e", "-c"], timeout=30) or res
     connectors = parse_modetest(res[1]) if res and res[0] == 0 else []
+    encoders = parse_encoders(res[1]) if res and res[0] == 0 else {}
     if res:
-        r.add_raw("modetest -c", res[1] + ("\n" + res[2] if res[2] else ""))
+        r.add_raw("modetest -e -c", res[1] + ("\n" + res[2] if res[2] else ""))
     else:
-        r.add_raw("modetest -c", "modetest is not installed (Debian package libdrm-tests)")
+        r.add_raw("modetest -e -c", "modetest is not installed (Debian package libdrm-tests)")
     hdmi = []
     for path in sorted(glob.glob("/sys/class/drm/card*-HDMI-A-*")):
         name = os.path.basename(path).split("-", 1)[1]
@@ -472,6 +516,7 @@ def find_hdmi(r, state):
         entry = {"name": name, "status": read(os.path.join(path, "status")), "edid": parse_edid(edid_bytes),
                  "kernel_modes": [], "props": {}}
         conn = next((c for c in connectors if c["name"] == name), None)
+        entry["port"] = board_port(path, conn["encoders"] if conn else (), encoders)
         if conn:
             entry["kernel_modes"] = [(m["w"], m["h"], m["hz"]) for m in conn["modes"] if not m["interlaced"]]
             entry["props"] = conn["props"]
@@ -497,7 +542,8 @@ def check_hdmi(r, state):
         return
     connected = [h for h in hdmi if h["status"] == "connected"]
     for h in hdmi:
-        r.item(OK if h["status"] == "connected" else INFO, h["name"], h["status"] or "unknown")
+        label = h["name"] + (f" (board port {h['port']})" if h.get("port") else "")
+        r.item(OK if h["status"] == "connected" else INFO, label, h["status"] or "unknown")
     if not connected:
         r.item(FAIL, "TV", "no HDMI port sees a TV; check the cable and that the TV is on")
         return
@@ -505,6 +551,13 @@ def check_hdmi(r, state):
     state["tv"] = tv
     if len(connected) > 1:
         r.item(INFO, "Several screens connected", f"reporting on {tv['name']}")
+    port = tv.get("port")
+    if port == "HDMI0":
+        r.verdict(OK, "Board HDMI port", "the TV is on HDMI0, the port that can drive 4K120")
+    elif port == "HDMI1":
+        r.verdict(WARN, "Board HDMI port", "the TV is on HDMI1, which stops at 4K60: move the cable to the board's HDMI0 port")
+    elif len(hdmi) > 1:
+        r.item(INFO, "Board HDMI port", "couldn't tell which board port the TV is on (raw details are in the saved report)")
     edid = tv["edid"]
     if not edid:
         r.item(FAIL, "TV EDID", "the TV's EDID couldn't be read (try another cable or HDMI port)")
@@ -565,8 +618,12 @@ def check_hdmi(r, state):
         elif label == "1440p120" and edid and not has_mode(edid["modes"], w, h, hz):
             r.verdict(WARN, f"{label} output", "the TV doesn't list it; sway may still set it as a custom mode")
         elif label == "4K120":
-            why = ("needs the vendor (4K120) image" if not state.get("vendor_kernel")
-                   else "the vendor kernel didn't offer it: try the TV's other HDMI 2.1 ports and its enhanced HDMI setting")
+            if not state.get("vendor_kernel"):
+                why = "needs the vendor (4K120) image"
+            elif tv.get("port") == "HDMI1":
+                why = "the board's HDMI1 port can't drive it: move the cable to HDMI0"
+            else:
+                why = "the vendor kernel didn't offer it: try the TV's other HDMI 2.1 ports and its enhanced HDMI setting"
             r.verdict(WARN, f"{label} output", why)
         else:
             r.verdict(FAIL, f"{label} output", "the driver doesn't offer it on this TV")
@@ -610,7 +667,7 @@ def check_network(r, state):
     elif best >= 1000:
         r.verdict(OK, "Ethernet", f"{best} Mb/s (Gigabit; GeForce NOW needs well under 100 Mb/s)")
     else:
-        r.verdict(WARN, "Ethernet", f"{best} Mb/s, slower than the board's Gigabit port")
+        r.verdict(WARN, "Ethernet", f"{best} Mb/s, slower than the board's Ethernet port")
 
 
 def check_audio(r, state):
