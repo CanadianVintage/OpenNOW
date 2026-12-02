@@ -38,6 +38,11 @@ git clone -q --depth 1 --branch "$wlroots_ref" \
   https://gitlab.freedesktop.org/wlroots/wlroots.git "$src/sway/subprojects/wlroots"
 
 cd "$src/sway"
+# Linked statically, libxkbcommon's internal expand_path() clashes with sway's
+# own function of that name. Rename sway's (its sources only, not the
+# subprojects).
+grep -rlw expand_path --include='*.[ch]' --exclude-dir=subprojects . |
+  xargs sed -i 's/\bexpand_path\b/sway_expand_path/g'
 # wlroots 0.20 needs pixman 0.46 and trixie has 0.44. wlroots brings no wrap
 # for it, so add one for the newest 0.46 release.
 pixman_tag=$(git ls-remote --tags --refs https://gitlab.freedesktop.org/pixman/pixman.git 'pixman-0.46.*' |
