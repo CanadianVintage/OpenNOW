@@ -326,6 +326,10 @@ FocusScope {
             rows.push(choice(qsTr("Microphone"), ShellStore.microphoneCaptureSupported ? ShellStore.microphoneDescription : qsTr("Microphone capture is unavailable in this build."),
                 "microphoneMode", ["disabled", "voice-activity"], [qsTr("Disabled"), qsTr("Open microphone")], "segments",
                 ShellStore.microphoneCaptureSupported ? [] : ["voice-activity"]))
+            // Only the Linux streamer decodes and plays surround so far.
+            if (Qt.platform.os === "linux")
+                rows.push(choice(qsTr("Speaker channels"), qsTr("Surround needs a 5.1 or 7.1 sound system and applies to the next session. If GeForce NOW sends stereo, OpenNOW plays stereo."),
+                "audioChannels", ["stereo", "5.1", "7.1"], [qsTr("Stereo"), "5.1", "7.1"], "segments"))
             rows.push(shortcut("Toggle stats", "Cycle the Qt stream statistics overlay", "shortcutToggleStats"))
             rows.push(shortcut("Toggle pointer lock", "Capture or release the mouse on the Qt stream surface", "shortcutTogglePointerLock"))
             rows.push(shortcut("Toggle fullscreen", "Switch the Qt application surface between fullscreen and windowed", "shortcutToggleFullscreen"))
@@ -398,6 +402,8 @@ FocusScope {
             choice(qsTr("Microphone"), ShellStore.microphoneCaptureSupported ? ShellStore.microphoneDescription : qsTr("Microphone capture is unavailable in this build."),
                 "microphoneMode", ["disabled", "voice-activity"], [qsTr("Disabled"), qsTr("Open microphone")], "segments",
                 ShellStore.microphoneCaptureSupported ? [] : ["voice-activity"]),
+            ...(Qt.platform.os === "linux" ? [choice(qsTr("Speaker channels"), qsTr("Surround needs a 5.1 or 7.1 sound system and applies to the next session. If GeForce NOW sends stereo, OpenNOW plays stereo."),
+                    "audioChannels", ["stereo", "5.1", "7.1"], [qsTr("Stereo"), "5.1", "7.1"], "segments")] : []),
             choice("Updates", qsTr("OpenNOW %1 · signed update feed").arg(ShellStore.updaterState.currentVersion || ""), "updateChannel", ["stable","nightly"], ["Stable","Nightly"], "segments"),
             toggle(qsTr("Automatically check for updates"), qsTr("Check every six hours while no streaming session is active."), "autoCheckForUpdates"),
             toggle(qsTr("Automatically download updates"), qsTr("Download verified updates while idle. Installation always requires your confirmation."), "autoDownloadUpdates"),

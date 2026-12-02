@@ -970,8 +970,11 @@ fn submit_audio_packet(
     }
 }
 
+/// Undecodable packets, with no surround packet decoded yet, before falling back to stereo.
+const SURROUND_FALLBACK_FAILURES: u32 = 3;
+
 fn run_audio_worker(
-    config: AudioConfig,
+    mut config: AudioConfig,
     packets: Arc<BoundedQueue<AudioPacket>>,
     events: EventQueue,
     unavailable: Arc<AtomicBool>,
@@ -1000,7 +1003,58 @@ fn run_audio_worker(
         resets: 0,
     };
     let mut rebuild_decoder = false;
+    // If surround was requested but the server keeps sending stereo, surround packets
+    // never decode. After a few failures with no surround packet decoded, play stereo
+    // and ignore the surround layout for the rest of the session.
+    let mut surround_decoded = false;
+    let mut surround_failures = 0_u32;
+    let mut surround_refused = false;
     loop {
+        if !surround_refused && !surround_decoded && surround_failures >= SURROUND_FALLBACK_FAILURES
+        {
+            surround_refused = true;
+            let stereo = AudioConfig {
+                channels: 2,
+                layout: None,
+                ..config.clone()
+            };
+            let reopened = OpusDecoder::open(&stereo).and_then(|decoder| {
+                drop(std::mem::replace(
+                    &mut sink,
+                    Box::new(ClosedAudioSink(backend)),
+                ));
+                open_audio_sink(&stereo).map(|output| (decoder, output))
+            });
+            match reopened {
+                Ok((decoder, output)) => {
+                    opus = decoder;
+                    sink = output;
+                    backend = sink.backend();
+                    config = stereo;
+                    emit(
+                        &events,
+                        BackendEvent::AudioDecodeError {
+                            message: "surround audio did not decode; the server appears to be \
+                                      sending stereo, so playing stereo"
+                                .to_owned(),
+                            consecutive: 0,
+                        },
+                    );
+                    emit(&events, BackendEvent::AudioSelected(backend));
+                }
+                Err(error) => {
+                    audio_unavailable(
+                        &packets,
+                        &events,
+                        &unavailable,
+                        backend,
+                        &recovery,
+                        format!("audio could not fall back to stereo: {error}"),
+                    );
+                    return;
+                }
+            }
+        }
         if rebuild_decoder {
             rebuild_decoder = false;
             match OpusDecoder::open(&config) {
@@ -1026,6 +1080,44 @@ fn run_audio_worker(
             QueuePop::TimedOut => continue,
             QueuePop::Closed => break,
         };
+        if let Some(layout) = packet.layout.as_deref()
+            && !surround_refused
+            && config.channel_layout().ok().as_ref() != Some(layout)
+        {
+            // The stream switched layout, for example from stereo to 5.1: reopen the
+            // decoder and the output with the new channel count and speaker order.
+            let next = config.with_layout(layout.clone());
+            let reopened = OpusDecoder::open(&next).and_then(|decoder| {
+                drop(std::mem::replace(
+                    &mut sink,
+                    Box::new(ClosedAudioSink(backend)),
+                ));
+                open_audio_sink(&next).map(|output| (decoder, output))
+            });
+            match reopened {
+                Ok((decoder, output)) => {
+                    opus = decoder;
+                    sink = output;
+                    backend = sink.backend();
+                    config = next;
+                    emit(&events, BackendEvent::AudioSelected(backend));
+                }
+                Err(error) => {
+                    audio_unavailable(
+                        &packets,
+                        &events,
+                        &unavailable,
+                        backend,
+                        &recovery,
+                        format!(
+                            "audio could not switch to {} channels: {error}",
+                            layout.channels
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
         let cancelled = || packets.is_closed();
         let concealed = match opus.conceal_before(&packet) {
             Ok(pcm) => pcm,
@@ -1076,9 +1168,13 @@ fn run_audio_worker(
         let pcm = match opus.decode(&packet) {
             Ok(pcm) => {
                 recovery.record_decoded();
+                surround_decoded |= config.channels > 2;
                 pcm
             }
             Err(error) => {
+                if config.channels > 2 && !surround_decoded {
+                    surround_failures += 1;
+                }
                 opus.record_dropped_packet(&packet);
                 match record_audio_decode_failure(&events, &mut recovery, error.to_string()) {
                     AudioRecoveryAction::Skip => {}
@@ -1130,6 +1226,19 @@ fn record_audio_decode_failure(
         },
     );
     action
+}
+
+/// Stands in for an output while the worker swaps it for one with another layout.
+struct ClosedAudioSink(AudioBackend);
+
+impl AudioSink for ClosedAudioSink {
+    fn backend(&self) -> AudioBackend {
+        self.0
+    }
+
+    fn write(&mut self, _pcm: &[f32], _cancelled: &dyn Fn() -> bool) -> Result<()> {
+        Err(Error::QueueClosed)
+    }
 }
 
 enum AudioWriteError {

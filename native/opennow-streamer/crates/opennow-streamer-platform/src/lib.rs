@@ -36,6 +36,7 @@ pub use media::{
     DecodeTimingsReport, EncodedFrame, EncodedRecordingReceiver, MediaCodec, MediaColorQuality,
     MediaControl, MediaFeedback, MediaSession, MediaSink, MediaStreamConfig, MediaVideoCodec,
     MouseSettings, PushOutcome, ShortcutChord, StreamShortcutAction, StreamShortcutBindings,
+    supported_opus_channels,
 };
 pub use microphone::{
     EncodedMicrophoneFrame, MICROPHONE_FRAME_SAMPLES, MICROPHONE_SAMPLE_RATE,

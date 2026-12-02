@@ -3408,7 +3408,9 @@ fn consume_encoded_media(
             MediaCodec::Av1
         } else if frame.codec.eq_ignore_ascii_case("opus") {
             MediaCodec::Opus {
-                channels: frame.channels.unwrap_or(2).clamp(1, 2),
+                channels: opennow_streamer_platform::supported_opus_channels(
+                    frame.channels.unwrap_or(2),
+                ),
             }
         } else {
             MediaCodec::Unsupported(frame.codec)

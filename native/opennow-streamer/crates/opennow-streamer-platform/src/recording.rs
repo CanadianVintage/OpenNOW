@@ -13,6 +13,7 @@ use scuffle_av1::{ObuHeader, ObuType, seq::SequenceHeaderObu};
 
 use crate::media::{
     EncodedFrame, EncodedRecordingReceiver, MediaCodec, MediaStreamConfig, MediaVideoCodec,
+    supported_opus_channels,
 };
 
 const VIDEO_STREAM_INDEX: u32 = 0;
@@ -43,7 +44,7 @@ pub fn record_replay_matroska(
             .frames
             .iter()
             .find_map(|entry| match entry.frame.codec {
-                MediaCodec::Opus { channels } => Some(channels.clamp(1, 2)),
+                MediaCodec::Opus { channels } => Some(supported_opus_channels(channels)),
                 _ => None,
             })
             .unwrap_or(2);
@@ -303,7 +304,7 @@ fn record_matroska_inner(
         }
 
         if let MediaCodec::Opus { channels } = frame.codec {
-            audio_channels = channels.clamp(1, 2);
+            audio_channels = supported_opus_channels(channels);
         }
 
         if active.is_none() {
@@ -601,15 +602,31 @@ fn is_video_codec(codec: &MediaCodec, expected: MediaVideoCodec) -> bool {
     )
 }
 
+/// The Matroska/Ogg `OpusHead` (RFC 7845 section 5.1). Surround uses channel mapping
+/// family 1 with the standard stream layout the encoder uses for that channel count.
 fn opus_head(channels: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(19);
+    let channels = supported_opus_channels(channels);
+    let mut out = Vec::with_capacity(29);
     out.extend_from_slice(b"OpusHead");
     out.push(1);
-    out.push(channels.clamp(1, 2));
+    out.push(channels);
     out.extend_from_slice(&OPUS_PRE_SKIP.to_le_bytes());
     out.extend_from_slice(&OPUS_SAMPLE_RATE.to_le_bytes());
     out.extend_from_slice(&0_i16.to_le_bytes());
-    out.push(0);
+    let surround: Option<(u8, u8, &[u8])> = match channels {
+        6 => Some((4, 2, &[0, 4, 1, 2, 3, 5])),
+        8 => Some((5, 3, &[0, 6, 1, 2, 3, 4, 5, 7])),
+        _ => None,
+    };
+    match surround {
+        Some((streams, coupled, mapping)) => {
+            out.push(1);
+            out.push(streams);
+            out.push(coupled);
+            out.extend_from_slice(mapping);
+        }
+        None => out.push(0),
+    }
     out
 }
 
@@ -963,6 +980,20 @@ mod tests {
     use oxideav_core::{NullCodecResolver, ReadSeek};
 
     use super::*;
+
+    #[test]
+    fn opus_head_describes_surround_with_mapping_family_one() {
+        let stereo = opus_head(2);
+        assert_eq!(stereo.len(), 19);
+        assert_eq!((stereo[9], stereo[18]), (2, 0));
+        let five_one = opus_head(6);
+        assert_eq!(five_one.len(), 27);
+        assert_eq!(&five_one[18..], [1, 4, 2, 0, 4, 1, 2, 3, 5]);
+        let seven_one = opus_head(8);
+        assert_eq!(seven_one[9], 8);
+        assert_eq!(&seven_one[18..21], [1, 5, 3]);
+        assert_eq!(opus_head(5)[9], 2, "unsupported counts fall back to stereo");
+    }
 
     #[test]
     fn replay_exports_source_packets_with_shared_audio_offset_and_no_clobber() {

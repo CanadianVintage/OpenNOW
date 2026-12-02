@@ -2011,6 +2011,7 @@ fn streamer_context(mut session: Value, settings: &Value) -> Value {
         );
         normalized["enableHdr"] = json!(false);
         normalized["microphoneMode"] = json!("disabled");
+        normalized["audioChannels"] = json!("stereo");
         normalized["enableCloudGsync"] = json!(false);
         normalized["nativeCloudGsyncMode"] = json!("disabled");
         normalized["resolution"] = json!("1920x1080");

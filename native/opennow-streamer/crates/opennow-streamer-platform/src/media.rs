@@ -597,6 +597,15 @@ pub enum MediaCodec {
     Unsupported(String),
 }
 
+/// The Opus channel count to play: mono, stereo, 5.1 or 7.1. Anything else falls
+/// back to stereo.
+pub const fn supported_opus_channels(channels: u8) -> u8 {
+    match channels {
+        1 | 2 | 6 | 8 => channels,
+        _ => 2,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
     pub mid: String,
@@ -3440,13 +3449,34 @@ fn run_embedded_linux_video(shared: Arc<SharedPipeline>) {
     }
 }
 
+/// The shared standard layout for a surround channel count, built once per count.
+#[cfg(target_os = "linux")]
+fn linux_surround_layout(
+    channels: u8,
+) -> Option<Arc<opennow_streamer_platform_linux::OpusChannelLayout>> {
+    use std::sync::OnceLock;
+    static FIVE_ONE: OnceLock<Option<Arc<opennow_streamer_platform_linux::OpusChannelLayout>>> =
+        OnceLock::new();
+    static SEVEN_ONE: OnceLock<Option<Arc<opennow_streamer_platform_linux::OpusChannelLayout>>> =
+        OnceLock::new();
+    let cell = match channels {
+        6 => &FIVE_ONE,
+        8 => &SEVEN_ONE,
+        _ => return None,
+    };
+    cell.get_or_init(|| {
+        opennow_streamer_platform_linux::OpusChannelLayout::standard(channels).map(Arc::new)
+    })
+    .clone()
+}
+
 #[cfg(target_os = "linux")]
 fn run_embedded_linux_audio(shared: Arc<SharedPipeline>) {
     while let Some(frame) = shared.audio.pop() {
         if shared.paused.load(Ordering::Acquire) {
             continue;
         }
-        let MediaCodec::Opus { .. } = frame.codec else {
+        let MediaCodec::Opus { channels } = frame.codec else {
             continue;
         };
         let Some(ssrc) = frame.ssrc else {
@@ -3465,12 +3495,18 @@ fn run_embedded_linux_audio(shared: Arc<SharedPipeline>) {
             });
             continue;
         };
+        // Surround streams carry their layout so the audio worker can reopen its
+        // decoder and output with the right speakers; stereo keeps the default.
         let packet = match opennow_streamer_platform_linux::AudioPacket::new(
             Arc::clone(&frame.data),
             rtp_timestamp,
             frame.clock_rate_hz,
             ssrc,
-        ) {
+        )
+        .and_then(|packet| match linux_surround_layout(channels) {
+            Some(layout) => packet.with_layout(layout),
+            None => Ok(packet),
+        }) {
             Ok(packet) => packet,
             Err(error) => {
                 let _ = shared.feedback.send(MediaFeedback::DecoderError {

@@ -57,6 +57,7 @@ pub(crate) fn allocation_settings(settings: &Value, auth: &AuthSession) -> Value
         settings["enableHdr"] = json!(false);
         settings["nativeHdrSupported"] = json!(false);
         settings["microphoneMode"] = json!("disabled");
+        settings["audioChannels"] = json!("stereo");
         settings["enableCloudGsync"] = json!(false);
         settings["nativeCloudGsyncMode"] = json!("disabled");
         let (width, height) =
@@ -2130,7 +2131,7 @@ fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: 
             "dpi":dpi
         }],
         "useOps":true,
-        "audioMode":2,
+        "audioMode":requested_audio_channels(settings),
         "metaData":metadata,
         "sdrHdrMode":if hdr { 1 } else { 0 },
         "clientDisplayHdrCapabilities":null,
@@ -3377,6 +3378,23 @@ fn parse_resolution(value: &str) -> (i64, i64) {
         .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)))
         .filter(|(width, height)| *width > 0 && *height > 0)
         .unwrap_or((1920, 1080))
+}
+
+/// The speaker channel count to ask GeForce NOW for: 2 (stereo), 6 (5.1) or 8 (7.1).
+///
+/// The official client's session request sends `audioMode` 2 for stereo; surround
+/// sends the channel count the same way. Only the Linux streamer can decode and play
+/// multichannel Opus so far, so every other platform stays on stereo.
+pub(crate) fn requested_audio_channels(settings: &Value) -> u8 {
+    audio_channels_for(settings, cfg!(target_os = "linux"))
+}
+
+fn audio_channels_for(settings: &Value, surround_supported: bool) -> u8 {
+    match settings["audioChannels"].as_str() {
+        Some("5.1") if surround_supported => 6,
+        Some("7.1") if surround_supported => 8,
+        _ => 2,
+    }
 }
 
 fn setting_string(settings: &Value, key: &str, fallback: &str) -> String {
@@ -7021,6 +7039,17 @@ mod tests {
         assert_eq!(client_timezone_offset_ms(hours(1)), 3_600_000);
         let kathmandu = chrono::FixedOffset::east_opt(5 * 3600 + 45 * 60).unwrap();
         assert_eq!(client_timezone_offset_ms(kathmandu), 20_700_000);
+    }
+
+    #[test]
+    fn audio_mode_carries_the_requested_channel_count() {
+        for (setting, channels) in [("stereo", 2), ("5.1", 6), ("7.1", 8), ("bogus", 2)] {
+            let settings = json!({"audioChannels": setting});
+            assert_eq!(audio_channels_for(&settings, true), channels, "{setting}");
+            assert_eq!(audio_channels_for(&settings, false), 2, "{setting}");
+        }
+        let body = build_create_body("1", &json!({}), &json!({}), "device");
+        assert_eq!(body["sessionRequestData"]["audioMode"], 2);
     }
 
     #[test]

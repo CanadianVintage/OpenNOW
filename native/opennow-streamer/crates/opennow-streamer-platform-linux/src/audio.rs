@@ -13,6 +13,8 @@ use libloading::Library;
 use crate::{Error, Result, Subsystem};
 
 const OPUS_OK: c_int = 0;
+/// Largest single Opus packet (RFC 6716). A multistream packet carries one per stream.
+const OPUS_MAX_PACKET_BYTES: usize = 1275;
 const OPUS_MAX_FRAME_MS: usize = 120;
 const OPUS_RESET_STATE: c_int = 4028;
 const MAX_PLC_MS: usize = 100;
@@ -40,11 +42,102 @@ pub enum AudioBackendPreference {
     AlsaOnly,
 }
 
+/// How an Opus multistream packet maps onto speaker channels.
+///
+/// `mapping` uses RFC 7845 channel mapping family 1, so its output channels are in
+/// Vorbis order: FL, FR for stereo; FL, FC, FR, RL, RR, LFE for 5.1; and FL, FC, FR,
+/// SL, SR, RL, RR, LFE for 7.1. Each entry names the decoded stream channel (or 255
+/// for silence) that feeds that speaker. The decoder reorders the speakers to the
+/// SMPTE order PipeWire and HDMI expect (FL, FR, FC, LFE, RL, RR, SL, SR).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpusChannelLayout {
+    pub channels: u8,
+    pub streams: u8,
+    pub coupled_streams: u8,
+    pub mapping: Vec<u8>,
+}
+
+impl OpusChannelLayout {
+    /// The standard layout an encoder uses for this channel count.
+    pub fn standard(channels: u8) -> Option<Self> {
+        let (streams, coupled_streams, mapping): (u8, u8, &[u8]) = match channels {
+            1 => (1, 0, &[0]),
+            2 => (1, 1, &[0, 1]),
+            6 => (4, 2, &[0, 4, 1, 2, 3, 5]),
+            8 => (5, 3, &[0, 6, 1, 2, 3, 4, 5, 7]),
+            _ => return None,
+        };
+        Some(Self {
+            channels,
+            streams,
+            coupled_streams,
+            mapping: mapping.to_vec(),
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let invalid = |reason: &str| Err(Error::InvalidFormat(format!("Opus layout {reason}")));
+        if !matches!(self.channels, 1 | 2 | 6 | 8) {
+            return invalid("must be mono, stereo, 5.1 or 7.1");
+        }
+        if self.mapping.len() != usize::from(self.channels) {
+            return invalid("must map every output channel");
+        }
+        if self.streams == 0 || self.coupled_streams > self.streams {
+            return invalid("has an impossible stream count");
+        }
+        let decoded = usize::from(self.streams) + usize::from(self.coupled_streams);
+        if decoded > 255 {
+            return invalid("decodes too many channels");
+        }
+        if self
+            .mapping
+            .iter()
+            .any(|&index| index != 255 && usize::from(index) >= decoded)
+        {
+            return invalid("maps a channel that no stream decodes");
+        }
+        Ok(())
+    }
+
+    /// The mapping to give libopus so it writes speakers in SMPTE order.
+    fn smpte_mapping(&self) -> Vec<u8> {
+        let order: &[usize] = match self.channels {
+            6 => &[0, 2, 1, 5, 3, 4],
+            8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+            _ => return self.mapping.clone(),
+        };
+        order.iter().map(|&vorbis| self.mapping[vorbis]).collect()
+    }
+}
+
+/// PipeWire channel positions for SMPTE-ordered PCM, or `None` to keep pw-cat's
+/// default for mono and stereo.
+pub(crate) fn pipewire_channel_map(channels: usize) -> Option<&'static str> {
+    match channels {
+        6 => Some("FL,FR,FC,LFE,RL,RR"),
+        8 => Some("FL,FR,FC,LFE,RL,RR,SL,SR"),
+        _ => None,
+    }
+}
+
+/// ALSA's default surround order (FL, FR, RL, RR, FC, LFE, SL, SR) as indexes into
+/// SMPTE-ordered frames, or `None` when the orders already agree.
+fn alsa_channel_order(channels: usize) -> Option<&'static [usize]> {
+    match channels {
+        6 => Some(&[0, 1, 4, 5, 2, 3]),
+        8 => Some(&[0, 1, 4, 5, 2, 3, 6, 7]),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioConfig {
     pub muted: Arc<std::sync::atomic::AtomicBool>,
     pub sample_rate: u32,
     pub channels: u8,
+    /// The stream's multistream layout. `None` uses the standard layout for `channels`.
+    pub layout: Option<OpusChannelLayout>,
     pub queue_depth: usize,
     pub preference: AudioBackendPreference,
     pub alsa_device: String,
@@ -57,6 +150,7 @@ impl Default for AudioConfig {
             muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sample_rate: 48_000,
             channels: 2,
+            layout: None,
             queue_depth: 12,
             preference: AudioBackendPreference::PipeWireThenAlsa,
             alsa_device: "default".to_owned(),
@@ -66,6 +160,28 @@ impl Default for AudioConfig {
 }
 
 impl AudioConfig {
+    /// The multistream layout the decoder uses.
+    pub fn channel_layout(&self) -> Result<OpusChannelLayout> {
+        match &self.layout {
+            Some(layout) => Ok(layout.clone()),
+            None => OpusChannelLayout::standard(self.channels).ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "no standard Opus layout for {} channels",
+                    self.channels
+                ))
+            }),
+        }
+    }
+
+    /// This configuration, switched to another stream layout.
+    pub fn with_layout(&self, layout: OpusChannelLayout) -> Self {
+        Self {
+            channels: layout.channels,
+            layout: Some(layout),
+            ..self.clone()
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.output_device.is_empty() {
             let name = self
@@ -86,10 +202,18 @@ impl AudioConfig {
                 self.sample_rate
             )));
         }
-        if !matches!(self.channels, 1 | 2) {
+        if !matches!(self.channels, 1 | 2 | 6 | 8) {
             return Err(Error::InvalidFormat(
-                "Opus audio must be mono or stereo".to_owned(),
+                "Opus audio must be mono, stereo, 5.1 or 7.1".to_owned(),
             ));
+        }
+        if let Some(layout) = &self.layout {
+            layout.validate()?;
+            if layout.channels != self.channels {
+                return Err(Error::InvalidFormat(
+                    "Opus layout channel count does not match the audio channel count".to_owned(),
+                ));
+            }
         }
         if self.queue_depth == 0 || self.queue_depth > 256 {
             return Err(Error::InvalidFormat(
@@ -111,6 +235,9 @@ pub struct AudioPacket {
     pub rtp_timestamp: u32,
     pub clock_rate_hz: u32,
     pub ssrc: u32,
+    /// The negotiated layout when the stream is not plain stereo. The audio worker
+    /// reopens its decoder and output when this differs from what is playing.
+    pub layout: Option<Arc<OpusChannelLayout>>,
 }
 
 impl AudioPacket {
@@ -126,16 +253,33 @@ impl AudioPacket {
             rtp_timestamp,
             clock_rate_hz,
             ssrc,
+            layout: None,
         };
         packet.validate()?;
         Ok(packet)
+    }
+
+    /// Tags the packet with a multistream layout, such as 5.1 or 7.1.
+    pub fn with_layout(mut self, layout: Arc<OpusChannelLayout>) -> Result<Self> {
+        layout.validate()?;
+        self.layout = Some(layout);
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn max_bytes(&self) -> usize {
+        let streams = self
+            .layout
+            .as_ref()
+            .map_or(1, |layout| usize::from(layout.streams));
+        OPUS_MAX_PACKET_BYTES * streams.max(1)
     }
 
     pub fn validate(&self) -> Result<()> {
         if self.data.is_empty() {
             return Err(Error::InvalidFormat("Opus packet is empty".to_owned()));
         }
-        if self.data.len() > 1275 {
+        if self.data.len() > self.max_bytes() {
             return Err(Error::InvalidFormat(
                 "Opus packet exceeds the maximum packet size".to_owned(),
             ));
@@ -149,7 +293,8 @@ impl AudioPacket {
     }
 }
 
-type OpusDecoderCreate = unsafe extern "C" fn(c_int, c_int, *mut c_int) -> *mut c_void;
+type OpusDecoderCreate =
+    unsafe extern "C" fn(c_int, c_int, c_int, c_int, *const u8, *mut c_int) -> *mut c_void;
 type OpusDecodeFloat =
     unsafe extern "C" fn(*mut c_void, *const u8, c_int, *mut f32, c_int, c_int) -> c_int;
 type OpusDecoderCtl = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
@@ -179,24 +324,32 @@ impl OpusDecoder {
                 .or_else(|_| Library::new("libopus.so"))
                 .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
             let create: OpusDecoderCreate = *library
-                .get(b"opus_decoder_create\0")
+                .get(b"opus_multistream_decoder_create\0")
                 .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
             let decode_float: OpusDecodeFloat = *library
-                .get(b"opus_decode_float\0")
+                .get(b"opus_multistream_decode_float\0")
                 .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
             let decoder_ctl: OpusDecoderCtl = *library
-                .get(b"opus_decoder_ctl\0")
+                .get(b"opus_multistream_decoder_ctl\0")
                 .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
-            let destroy: OpusDecoderDestroy = *library
-                .get(b"opus_decoder_destroy\0")
-                .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
+            let destroy: OpusDecoderDestroy =
+                *library
+                    .get(b"opus_multistream_decoder_destroy\0")
+                    .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
             let strerror: OpusStrError = *library
                 .get(b"opus_strerror\0")
                 .map_err(|error| Error::unavailable(Subsystem::Opus, error.to_string()))?;
+            // The multistream decoder handles mono and stereo as one-stream layouts, so
+            // every channel count takes the same path.
+            let layout = config.channel_layout()?;
+            let mapping = layout.smpte_mapping();
             let mut status = 0;
             let handle = NonNull::new(create(
                 config.sample_rate as c_int,
-                config.channels as c_int,
+                c_int::from(layout.channels),
+                c_int::from(layout.streams),
+                c_int::from(layout.coupled_streams),
+                mapping.as_ptr(),
                 &mut status,
             ));
             if status != OPUS_OK || handle.is_none() {
@@ -471,6 +624,8 @@ type SndStrError = unsafe extern "C" fn(c_int) -> *const c_char;
 struct AlsaSink {
     muted: Arc<std::sync::atomic::AtomicBool>,
     silence: Vec<f32>,
+    /// SMPTE-to-ALSA speaker order for surround, with a buffer to reorder into.
+    reorder: Option<(&'static [usize], Vec<f32>)>,
     _library: Library,
     handle: NonNull<c_void>,
     writei: SndPcmWriteI,
@@ -550,6 +705,18 @@ impl AlsaSink {
                         * OPUS_MAX_FRAME_MS
                         / 1000
                 ],
+                reorder: alsa_channel_order(usize::from(config.channels)).map(|order| {
+                    (
+                        order,
+                        vec![
+                            0.0;
+                            config.sample_rate as usize
+                                * config.channels as usize
+                                * OPUS_MAX_FRAME_MS
+                                / 1000
+                        ],
+                    )
+                }),
                 handle,
                 writei,
                 recover,
@@ -583,6 +750,9 @@ impl AudioSink for AlsaSink {
             let samples = &pcm[offset..pcm.len().min(offset + self.silence.len())];
             let samples = if self.muted.load(std::sync::atomic::Ordering::Acquire) {
                 &self.silence[..samples.len()]
+            } else if let Some((order, buffer)) = self.reorder.as_mut() {
+                reorder_frames(samples, order, &mut buffer[..samples.len()]);
+                &buffer[..samples.len()]
             } else {
                 samples
             };
@@ -629,6 +799,18 @@ impl Drop for AlsaSink {
         unsafe {
             (self.drop_pcm)(self.handle.as_ptr());
             (self.close)(self.handle.as_ptr());
+        }
+    }
+}
+
+/// Copies interleaved frames, taking output channel `i` from input channel `order[i]`.
+fn reorder_frames(input: &[f32], order: &[usize], output: &mut [f32]) {
+    for (source, target) in input
+        .chunks_exact(order.len())
+        .zip(output.chunks_exact_mut(order.len()))
+    {
+        for (slot, &from) in target.iter_mut().zip(order) {
+            *slot = source[from];
         }
     }
 }
@@ -700,19 +882,20 @@ impl PipeWireSink {
                 "{\"node.dont-fallback\":true,\"node.dont-reconnect\":true}",
             ]);
         }
+        command.args([
+            "--playback",
+            "--format",
+            "f32",
+            "--rate",
+            &config.sample_rate.to_string(),
+            "--channels",
+            &config.channels.to_string(),
+        ]);
+        if let Some(map) = pipewire_channel_map(usize::from(config.channels)) {
+            command.args(["--channel-map", map]);
+        }
         command
-            .args([
-                "--playback",
-                "--format",
-                "f32",
-                "--rate",
-                &config.sample_rate.to_string(),
-                "--channels",
-                &config.channels.to_string(),
-                "--latency",
-                PIPEWIRE_NODE_LATENCY,
-                "-",
-            ])
+            .args(["--latency", PIPEWIRE_NODE_LATENCY, "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1132,6 +1315,241 @@ mod tests {
         let encoder =
             OpusEncoder::new(48_000, Channels::Stereo, Application::Audio).expect("encoder");
         (decoder, encoder)
+    }
+
+    /// Encodes Vorbis-ordered surround PCM with the system libopus multistream encoder.
+    struct SurroundEncoder {
+        _library: Library,
+        handle: *mut c_void,
+        encode: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *mut u8, i32) -> i32,
+        destroy: unsafe extern "C" fn(*mut c_void),
+        channels: usize,
+    }
+
+    impl SurroundEncoder {
+        fn new(layout: &OpusChannelLayout) -> Self {
+            const OPUS_APPLICATION_AUDIO: c_int = 2049;
+            type Create = unsafe extern "C" fn(
+                i32,
+                c_int,
+                c_int,
+                c_int,
+                *const u8,
+                c_int,
+                *mut c_int,
+            ) -> *mut c_void;
+            unsafe {
+                let library = Library::new("libopus.so.0")
+                    .or_else(|_| Library::new("libopus.so"))
+                    .expect("libopus");
+                let create: Create = *library
+                    .get(b"opus_multistream_encoder_create\0")
+                    .expect("create");
+                let encode = *library
+                    .get(b"opus_multistream_encode_float\0")
+                    .expect("encode");
+                let destroy = *library
+                    .get(b"opus_multistream_encoder_destroy\0")
+                    .expect("destroy");
+                let mut status = 0;
+                let handle = create(
+                    48_000,
+                    c_int::from(layout.channels),
+                    c_int::from(layout.streams),
+                    c_int::from(layout.coupled_streams),
+                    layout.mapping.as_ptr(),
+                    OPUS_APPLICATION_AUDIO,
+                    &mut status,
+                );
+                assert_eq!(status, OPUS_OK);
+                assert!(!handle.is_null());
+                Self {
+                    _library: library,
+                    handle,
+                    encode,
+                    destroy,
+                    channels: usize::from(layout.channels),
+                }
+            }
+        }
+
+        /// One 20 ms frame with a sine on each listed (Vorbis-order channel, Hz) pair.
+        fn frame(&mut self, start: usize, tones: &[(usize, f32)]) -> Arc<[u8]> {
+            let mut pcm = vec![0.0_f32; 960 * self.channels];
+            for (index, frame) in pcm.chunks_exact_mut(self.channels).enumerate() {
+                let seconds = (start + index) as f32 / 48_000.0;
+                for &(channel, frequency) in tones {
+                    frame[channel] = (seconds * frequency * std::f32::consts::TAU).sin() * 0.4;
+                }
+            }
+            let mut buffer = vec![0_u8; OPUS_MAX_PACKET_BYTES * 8];
+            let len = unsafe {
+                (self.encode)(
+                    self.handle,
+                    pcm.as_ptr(),
+                    960,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as i32,
+                )
+            };
+            assert!(len > 0, "multistream encode failed: {len}");
+            Arc::from(&buffer[..len as usize])
+        }
+    }
+
+    impl Drop for SurroundEncoder {
+        fn drop(&mut self) {
+            unsafe { (self.destroy)(self.handle) }
+        }
+    }
+
+    /// Root-mean-square level of each channel in interleaved PCM.
+    fn channel_levels(pcm: &[f32], channels: usize) -> Vec<f32> {
+        let frames = (pcm.len() / channels).max(1) as f32;
+        (0..channels)
+            .map(|channel| {
+                let energy: f32 = pcm
+                    .iter()
+                    .skip(channel)
+                    .step_by(channels)
+                    .map(|sample| sample * sample)
+                    .sum();
+                (energy / frames).sqrt()
+            })
+            .collect()
+    }
+
+    /// Decodes a few frames carrying tones on the given Vorbis-order channels and
+    /// returns the per-channel levels of the last decoded frame, in output order.
+    fn decoded_surround_levels(channels: u8, tones: &[(usize, f32)]) -> Vec<f32> {
+        let layout = OpusChannelLayout::standard(channels).expect("layout");
+        let mut encoder = SurroundEncoder::new(&layout);
+        let config = AudioConfig::default().with_layout(layout.clone());
+        let mut decoder = OpusDecoder::open(&config).expect("surround decoder");
+        let layout = Arc::new(layout);
+        let mut levels = Vec::new();
+        for frame in 0..10 {
+            let packet = AudioPacket::new(
+                encoder.frame(frame * 960, tones),
+                (frame * 960) as u32,
+                48_000,
+                7,
+            )
+            .and_then(|packet| packet.with_layout(Arc::clone(&layout)))
+            .expect("surround packet");
+            let pcm = decoder.decode(&packet).expect("decode");
+            assert_eq!(pcm.len(), 960 * usize::from(channels));
+            levels = channel_levels(pcm, usize::from(channels));
+        }
+        levels
+    }
+
+    fn assert_only_loud(levels: &[f32], loud: &[usize]) {
+        for (channel, level) in levels.iter().enumerate() {
+            if loud.contains(&channel) {
+                assert!(
+                    *level > 0.1,
+                    "channel {channel} should carry a tone: {levels:?}"
+                );
+            } else {
+                assert!(
+                    *level < 0.05,
+                    "channel {channel} should be quiet: {levels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standard_layouts_match_rfc_7845_family_one() {
+        let five_one = OpusChannelLayout::standard(6).expect("5.1");
+        assert_eq!((five_one.streams, five_one.coupled_streams), (4, 2));
+        assert_eq!(five_one.mapping, [0, 4, 1, 2, 3, 5]);
+        let seven_one = OpusChannelLayout::standard(8).expect("7.1");
+        assert_eq!((seven_one.streams, seven_one.coupled_streams), (5, 3));
+        assert_eq!(seven_one.mapping, [0, 6, 1, 2, 3, 4, 5, 7]);
+        assert!(OpusChannelLayout::standard(4).is_none());
+        for channels in [1, 2, 6, 8] {
+            OpusChannelLayout::standard(channels)
+                .expect("layout")
+                .validate()
+                .expect("valid");
+        }
+    }
+
+    #[test]
+    fn layouts_reject_impossible_mappings() {
+        let mut layout = OpusChannelLayout::standard(6).expect("5.1");
+        layout.mapping[2] = 6;
+        assert!(layout.validate().is_err());
+        layout.mapping[2] = 255;
+        assert!(layout.validate().is_ok(), "255 marks a silent speaker");
+        layout.mapping.pop();
+        assert!(layout.validate().is_err());
+        let mut layout = OpusChannelLayout::standard(8).expect("7.1");
+        layout.coupled_streams = 6;
+        assert!(layout.validate().is_err());
+        let config = AudioConfig {
+            channels: 2,
+            layout: OpusChannelLayout::standard(6),
+            ..AudioConfig::default()
+        };
+        assert!(
+            config.validate().is_err(),
+            "layout and channel count must agree"
+        );
+    }
+
+    #[test]
+    fn surround_packets_may_carry_one_full_packet_per_stream() {
+        let layout = Arc::new(OpusChannelLayout::standard(8).expect("7.1"));
+        let large = Arc::<[u8]>::from(vec![0xfc; OPUS_MAX_PACKET_BYTES * 5]);
+        assert!(AudioPacket::new(Arc::clone(&large), 0, 48_000, 7).is_err());
+        let packet = AudioPacket::new(Arc::<[u8]>::from([0xfc]), 0, 48_000, 7).expect("packet");
+        let packet = AudioPacket {
+            data: large,
+            ..packet
+        };
+        assert!(packet.with_layout(layout).is_ok());
+    }
+
+    #[test]
+    fn five_one_decodes_to_smpte_speaker_order() {
+        // Vorbis order is FL, FC, FR, RL, RR, LFE; SMPTE is FL, FR, FC, LFE, RL, RR.
+        let levels = decoded_surround_levels(6, &[(1, 440.0), (4, 1_000.0)]);
+        assert_only_loud(&levels, &[2, 5]);
+        let levels = decoded_surround_levels(6, &[(5, 60.0)]);
+        assert_only_loud(&levels, &[3]);
+    }
+
+    #[test]
+    fn seven_one_decodes_to_smpte_speaker_order() {
+        // Vorbis order is FL, FC, FR, SL, SR, RL, RR, LFE; SMPTE is FL, FR, FC, LFE,
+        // RL, RR, SL, SR.
+        let levels = decoded_surround_levels(8, &[(3, 440.0), (6, 1_000.0)]);
+        assert_only_loud(&levels, &[6, 5]);
+        let levels = decoded_surround_levels(8, &[(7, 60.0), (2, 700.0)]);
+        assert_only_loud(&levels, &[3, 1]);
+    }
+
+    #[test]
+    fn surround_outputs_name_their_speakers() {
+        assert_eq!(pipewire_channel_map(2), None);
+        assert_eq!(pipewire_channel_map(6), Some("FL,FR,FC,LFE,RL,RR"));
+        assert_eq!(pipewire_channel_map(8), Some("FL,FR,FC,LFE,RL,RR,SL,SR"));
+        // ALSA's 5.1 order is FL, FR, RL, RR, FC, LFE.
+        let smpte = [
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+        ];
+        let mut alsa = [0.0; 12];
+        reorder_frames(&smpte, alsa_channel_order(6).expect("order"), &mut alsa);
+        assert_eq!(
+            alsa,
+            [
+                1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 11.0, 12.0, 15.0, 16.0, 13.0, 14.0
+            ]
+        );
+        assert!(alsa_channel_order(2).is_none());
     }
 
     #[test]
