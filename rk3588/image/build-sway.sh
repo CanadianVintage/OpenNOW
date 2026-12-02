@@ -53,11 +53,15 @@ depth = 1
 pixman-1 = idep_pixman
 WRAP
 # default_library=static applies to the subprojects too: wlroots and any
-# library meson has to fetch end up inside the sway binary.
+# library meson has to fetch end up inside the sway binary. sway turns
+# warnings into errors for every subproject, which newer GCC trips over in
+# libdrm, so that is off; libdrm's desktop GPU helpers aren't needed at all.
 meson setup build \
   --prefix=/usr/local --buildtype=release --wrap-mode=default \
   --force-fallback-for=pixman-1 \
   -Ddefault_library=static \
+  -Dwerror=false \
+  -Dlibdrm:intel=disabled -Dlibdrm:radeon=disabled -Dlibdrm:amdgpu=disabled -Dlibdrm:nouveau=disabled \
   -Dman-pages=disabled -Dtray=disabled -Dgdk-pixbuf=disabled \
   -Dswaybar=false -Dswaynag=true -Ddefault-wallpaper=false \
   -Dzsh-completions=false -Dbash-completions=false -Dfish-completions=false \
