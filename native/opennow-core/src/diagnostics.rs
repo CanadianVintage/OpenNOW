@@ -73,6 +73,16 @@ pub fn stream_profile_evidence(session: &Value) -> Value {
                 fields.insert(field.to_owned(), json!(number));
             }
         }
+        // Whether Cloud G-SYNC (and Reflex, which it turns on) was asked for,
+        // and whether the server's finalized features kept it.
+        for field in ["cloudGsync", "reflex"] {
+            if let Some(value) = session[section].get(field) {
+                let flag = value
+                    .as_bool()
+                    .or_else(|| value.as_i64().map(|number| number != 0));
+                fields.insert(field.to_owned(), json!(flag));
+            }
+        }
         evidence[section] = Value::Object(fields);
     }
     evidence
@@ -1230,8 +1240,8 @@ mod tests {
         let session = json!({
             "sessionId":"private-session", "accessToken":"private-token",
             "negotiatedStreamProfile":{"codec":"H265", "codecSource":"request", "colorQuality":"10bit_420", "enableHdr":true},
-            "requestedStreamingFeatures":{"codec":"2", "bitDepth":1, "chromaFormat":0, "token":"private-token"},
-            "finalizedStreamingFeatures":{"bitDepth":null, "chromaFormat":1, "password":"private-password"}
+            "requestedStreamingFeatures":{"codec":"2", "bitDepth":1, "chromaFormat":0, "cloudGsync":true, "reflex":true, "token":"private-token"},
+            "finalizedStreamingFeatures":{"bitDepth":null, "chromaFormat":1, "cloudGsync":0, "password":"private-password"}
         });
         let evidence = stream_profile_evidence(&session);
         assert_eq!(evidence["codec"], "H265");
@@ -1240,17 +1250,21 @@ mod tests {
         assert_eq!(evidence["enableHdr"], true);
         assert_eq!(
             evidence["requestedStreamingFeatures"],
-            json!({"codec":2,"bitDepth":1,"chromaFormat":0})
+            json!({"codec":2,"bitDepth":1,"chromaFormat":0,"cloudGsync":true,"reflex":true})
         );
         assert_eq!(
             evidence["finalizedStreamingFeatures"],
-            json!({"bitDepth":null,"chromaFormat":1})
+            json!({"bitDepth":null,"chromaFormat":1,"cloudGsync":false})
         );
         assert!(!evidence.to_string().contains("private"));
         let invalid = stream_profile_evidence(&json!({
             "negotiatedStreamProfile":{"codec":"private-token", "codecSource":"private-token", "colorQuality":"private-token", "enableHdr":"private-token"},
-            "requestedStreamingFeatures":{"codec":"private-token","bitDepth":{},"chromaFormat":["private-token"]}
+            "requestedStreamingFeatures":{"codec":"private-token","bitDepth":{},"chromaFormat":["private-token"],"cloudGsync":"private-token"}
         }));
+        assert_eq!(
+            invalid["requestedStreamingFeatures"]["cloudGsync"],
+            Value::Null
+        );
         assert_eq!(invalid["codec"], Value::Null);
         assert_eq!(invalid["codecSource"], Value::Null);
         assert_eq!(invalid["colorQuality"], Value::Null);

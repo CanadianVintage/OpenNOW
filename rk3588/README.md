@@ -71,6 +71,12 @@ It takes under a minute, changes nothing, and reports:
 - **Audio**: the HDMI sound card and how many PCM channels the TV accepts
   (GeForce NOW sends at most 7.1 PCM).
 - **Controllers**: 8BitDo receivers and every game controller Linux sees.
+- **Cloud G-SYNC**: whether the GeForce NOW server accepted Cloud G-SYNC in
+  the last session, and whether it paced frames for VRR (`sender_paced=1` in
+  OpenNOW's log). The box can't switch the TV to VRR yet, so this only shows
+  what the server does. To try it, turn on **Cloud G-Sync** in OpenNOW's
+  settings (or the quick menu during a stream), play any game for a minute,
+  quit, and run `opennow-check` again.
 
 It ends with a short summary. A copy, with the raw details behind it (the TV's
 EDID decoded, the display connector properties, the decoder probe and the

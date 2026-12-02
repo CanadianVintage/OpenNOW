@@ -8,7 +8,8 @@ Run it once on the board, over SSH as root, after the first boot:
 It reports what the box can actually do on this TV and network: the hardware
 video decoders OpenNOW finds, the HDMI modes and refresh rates offered (4K60,
 1440p120, 4K120), what the TV says about HDMI 2.1 FRL, HDR and VRR, the
-Ethernet link speed, the TV's audio channels, and the connected controllers.
+Ethernet link speed, the TV's audio channels, the connected controllers, and
+whether the GeForce NOW server accepted Cloud G-SYNC in the last session.
 It only reads; it changes nothing.
 
 A copy of the report, with the raw details (EDID, display connector
@@ -306,7 +307,7 @@ class Report:
                 status, label, detail = entry
                 out.append(f"  {self._tag(status, color)} {label}" + (f": {detail}" if detail else ""))
         out += ["", "== Summary =="]
-        order = ["H.265", "AV1", "H.264", "4K60", "1440p120", "4K120", "HDR", "VRR", "Ethernet", "Surround", "Controllers"]
+        order = ["H.265", "AV1", "H.264", "4K60", "1440p120", "4K120", "HDR", "VRR", "Cloud G-SYNC", "Ethernet", "Surround", "Controllers"]
         rank = lambda v: next((i for i, k in enumerate(order) if v[1].startswith(k)), len(order))
         for status, label, detail in sorted(self.verdicts, key=rank):
             out.append(f"  {self._tag(status, color)} {label}" + (f": {detail}" if detail else ""))
@@ -664,6 +665,108 @@ def check_controllers(r, state):
         r.verdict(WARN, "Controllers", "none seen: plug in the receivers and switch the controllers on, then run this again")
 
 
+GSYNC_STEPS = ("in OpenNOW turn on Cloud G-Sync (Settings, or the quick menu during a stream), "
+               "play any game for a minute, quit, then run opennow-check again")
+
+
+def parse_profile_log(text):
+    """The newest stream profile OpenNOW's core logged: (time in ms, evidence dict) or None."""
+    latest = None
+    for line in text.splitlines():
+        m = re.match(r"^(\d+) \[streamer\] prepare_profile: (\{.*\})\s*$", line)
+        if m:
+            try:
+                latest = (int(m.group(1)), json.loads(m.group(2)))
+            except json.JSONDecodeError:
+                continue
+    return latest
+
+
+def parse_pacing_log(text):
+    """sender_paced values from OpenNOW's "Sender frame pacing" log lines, oldest first."""
+    return [int(v) for v in re.findall(r"Sender frame pacing: metadata=\S+ sender_paced=(\d+)", text)]
+
+
+def gsync_setting(settings):
+    """Mirror OpenNOW's own rule: the native mode overrides the general toggle."""
+    mode = settings.get("nativeCloudGsyncMode") or "auto"
+    if mode == "disabled":
+        return False
+    if mode == "forced":
+        return True
+    return bool(settings.get("enableCloudGsync", False))
+
+
+def gsync_verdict(setting, profile, paced):
+    """(status, detail) for what the server did with Cloud G-SYNC."""
+    evidence = profile[1] if profile else {}
+    requested = (evidence.get("requestedStreamingFeatures") or {}).get("cloudGsync")
+    finalized = (evidence.get("finalizedStreamingFeatures") or {}).get("cloudGsync")
+    note = " The box can't switch the TV to VRR yet, so this only shows what the server does."
+    if finalized is True or 1 in paced:
+        how = " and ".join(w for ok, w in ((finalized is True, "kept it in the session's final features"),
+                                           (1 in paced, "paced frames for VRR (sender_paced=1)")) if ok)
+        return OK, f"the server accepted it: it {how}." + note
+    if requested is True and finalized is False:
+        return WARN, "OpenNOW asked for it but the server turned it off in the session's final features." + note
+    if requested is True:
+        if paced:
+            return WARN, "OpenNOW asked for it, but the server sent unpaced frames (sender_paced=0) and didn't confirm it." + note
+        return INFO, "OpenNOW asked for it, but no answer from the server was logged; play a little longer and check again."
+    if profile and requested is None and setting:
+        return INFO, "the last session predates this check's logging or Cloud G-Sync was off then; " + GSYNC_STEPS
+    return INFO, "not tried yet: " + GSYNC_STEPS
+
+
+def check_cloud_gsync(r, state):
+    r.section("Cloud G-SYNC (what the server does)")
+    try:
+        import pwd
+        home = pwd.getpwnam(KIOSK_USER).pw_dir
+    except (KeyError, ImportError):
+        home = f"/home/{KIOSK_USER}"
+    data_dir = os.path.join(home, ".config", "OpenNOW")
+    try:
+        with open(os.path.join(data_dir, "settings.json"), encoding="utf-8") as f:
+            settings = json.load(f)
+        if not isinstance(settings, dict):
+            settings = {}
+    except (OSError, ValueError):
+        settings = {}
+    setting = gsync_setting(settings)
+    mode = settings.get("nativeCloudGsyncMode") or "auto"
+    r.item(OK if setting else INFO, "Cloud G-Sync in OpenNOW's settings",
+           ("on" if setting else "off") + ("" if mode == "auto" else f" (mode {mode})"))
+    if settings.get("webrtcCompatibilityMode") == "on":
+        r.item(WARN, "WebRTC compatibility mode", "on, which always sends Cloud G-Sync off")
+
+    log_text = "\n".join(read(os.path.join(data_dir, "diagnostics", n)) for n in ("previous.log", "current.log"))
+    profile = parse_profile_log(log_text)
+    if profile:
+        at = datetime.datetime.fromtimestamp(profile[0] / 1000).strftime("%Y-%m-%d %H:%M")
+        evidence = profile[1]
+        req = (evidence.get("requestedStreamingFeatures") or {}).get("cloudGsync")
+        fin = (evidence.get("finalizedStreamingFeatures") or {}).get("cloudGsync")
+        words = {True: "on", False: "off", None: "not reported"}
+        r.item(INFO, f"Last session ({at})", f"asked for Cloud G-SYNC: {words.get(req, req)}; "
+               f"server's final answer: {words.get(fin, fin)}")
+        r.add_raw("Last stream profile (OpenNOW diagnostics)", json.dumps(evidence, indent=2))
+    else:
+        r.item(INFO, "Last session", "none logged yet")
+
+    journal = run(["journalctl", "-u", "opennow-kiosk.service", "--no-pager", "-o", "cat", "-n", "50000"], timeout=60)
+    pacing_lines = [l for l in (journal[1] if journal else "").splitlines() if "Sender frame pacing:" in l]
+    paced = parse_pacing_log("\n".join(pacing_lines))
+    r.add_raw("Sender frame pacing log lines", "\n".join(pacing_lines[-40:]))
+    if paced:
+        r.item(OK if 1 in paced else INFO, "Server frame pacing",
+               "seen (sender_paced=1)" if 1 in paced else "only unpaced frames seen (sender_paced=0)")
+    else:
+        r.item(INFO, "Server frame pacing", "no stream logged yet")
+    status, detail = gsync_verdict(setting, profile, paced)
+    r.verdict(status, "Cloud G-SYNC (server)", detail)
+
+
 def summarise(r, state):
     codecs = state.get("codecs", {})
     for name, label in (("h265", "H.265 hardware decode"), ("av1", "AV1 hardware decode"), ("h264", "H.264 hardware decode")):
@@ -711,7 +814,8 @@ def main(argv=None):
     r = Report(color)
     state = {}
     print("OpenNOW box check: reading the hardware (takes up to a minute)...", flush=True)
-    for check in (check_system, check_kiosk, check_decoders, check_hdmi, check_network, check_audio, check_controllers):
+    for check in (check_system, check_kiosk, check_decoders, check_hdmi, check_network, check_audio, check_controllers,
+                  check_cloud_gsync):
         try:
             check(r, state)
         except Exception as e:  # keep going: a partial report is still useful
