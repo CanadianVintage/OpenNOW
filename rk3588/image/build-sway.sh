@@ -22,12 +22,16 @@ apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates git build-essential meson ninja-build pkg-config cmake \
   bison flex python3 hwdata glslang-tools \
-  libffi-dev libexpat1-dev libxml2-dev \
+  libffi-dev libexpat1-dev libxml2-dev libwayland-dev \
   libegl-dev libgles-dev libgbm-dev libvulkan-dev libdisplay-info-dev \
   libinput-dev libudev-dev libseat-dev liblcms2-dev libpixman-1-dev \
   libjson-c-dev libpcre2-dev libcairo2-dev libpango1.0-dev libevdev-dev \
   xkb-data
 
+# libwayland-dev is only for its headers: sway's common library includes
+# wayland-client-protocol.h without taking the include path of meson's wayland
+# fallback, so it needs a system copy. Everything links against the newer
+# wayland that meson builds for wlroots.
 src=$(mktemp -d)
 git clone -q --depth 1 --branch "$sway_ref" https://github.com/swaywm/sway "$src/sway"
 git clone -q --depth 1 --branch "$wlroots_ref" \
