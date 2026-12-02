@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+"""Arrival-day check for the OpenNOW box.
+
+Run it once on the board, over SSH as root, after the first boot:
+
+    opennow-check
+
+It reports what the box can actually do on this TV and network: the hardware
+video decoders OpenNOW finds, the HDMI modes and refresh rates offered (4K60,
+1440p120, 4K120), what the TV says about HDMI 2.1 FRL, HDR and VRR, the
+Ethernet link speed, the TV's audio channels, and the connected controllers.
+It only reads; it changes nothing.
+
+A copy of the report, with the raw details (EDID, display connector
+properties, decoder probe, kernel log), is saved under /var/log/opennow-check/.
+
+Exit status: 0 when nothing failed, 1 when a check failed, 2 on an internal
+error.
+"""
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+KIOSK_USER = "gfn"
+STREAMER = "/opt/opennow/usr/bin/opennow-streamer"
+STREAMER_LIBS = "/opt/opennow/usr/lib"
+LOG_DIR = "/var/log/opennow-check"
+TOOL_PATH = os.pathsep.join(["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
+
+OK, WARN, FAIL, INFO = "OK", "WARN", "FAIL", "INFO"
+
+
+# --------------------------------------------------------------------------
+# EDID parsing (base block plus CTA-861 extensions)
+# --------------------------------------------------------------------------
+
+# The CTA-861 video codes (VICs) this box cares about: (width, height, Hz).
+VICS = {
+    1: (640, 480, 60), 4: (1280, 720, 60), 16: (1920, 1080, 60),
+    19: (1280, 720, 50), 31: (1920, 1080, 50), 32: (1920, 1080, 24),
+    63: (1920, 1080, 120), 64: (1920, 1080, 100),
+    93: (3840, 2160, 24), 94: (3840, 2160, 25), 95: (3840, 2160, 30),
+    96: (3840, 2160, 50), 97: (3840, 2160, 60),
+    98: (4096, 2160, 24), 99: (4096, 2160, 25), 100: (4096, 2160, 30),
+    101: (4096, 2160, 50), 102: (4096, 2160, 60),
+    117: (3840, 2160, 100), 118: (3840, 2160, 120),
+}
+
+# HF-VSDB Max_FRL_Rate: total link bandwidth in Gbit/s (lanes x rate).
+FRL_RATES = {0: None, 1: "9 Gbps (3 lanes x 3)", 2: "18 Gbps (3 lanes x 6)", 3: "24 Gbps (4 lanes x 6)",
+             4: "32 Gbps (4 lanes x 8)", 5: "40 Gbps (4 lanes x 10)", 6: "48 Gbps (4 lanes x 12)"}
+
+AUDIO_FORMATS = {1: "PCM", 2: "AC-3 (Dolby Digital)", 3: "MPEG-1", 4: "MP3", 5: "MPEG-2", 6: "AAC",
+                 7: "DTS", 8: "ATRAC", 9: "DSD", 10: "E-AC-3 (Dolby Digital Plus)", 11: "DTS-HD",
+                 12: "MAT (Dolby TrueHD)", 13: "DST", 14: "WMA Pro"}
+
+
+def _dtd(block):
+    """Decode an 18-byte detailed timing descriptor into (w, h, Hz) or None."""
+    clock = int.from_bytes(block[0:2], "little") * 10_000
+    if clock == 0:
+        return None
+    hactive = block[2] | ((block[4] & 0xF0) << 4)
+    hblank = block[3] | ((block[4] & 0x0F) << 8)
+    vactive = block[5] | ((block[7] & 0xF0) << 4)
+    vblank = block[6] | ((block[7] & 0x0F) << 8)
+    interlaced = bool(block[17] & 0x80)
+    total = (hactive + hblank) * (vactive + vblank)
+    if not total:
+        return None
+    hz = clock / total * (2 if interlaced else 1)
+    return (hactive, vactive * (2 if interlaced else 1), round(hz, 2))
+
+
+def parse_edid(data):
+    """Return a dict with what the TV says it supports. Unknown parts stay empty."""
+    if len(data) < 128 or data[0:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return None
+    edid = {
+        "manufacturer": "", "product": int.from_bytes(data[10:12], "little"), "name": "",
+        "modes": [], "vics": [], "vics_420_only": [], "audio": [], "hdmi_vsdb": False,
+        "max_tmds_mhz": None, "max_frl": None, "allm": False, "vrr": None, "freesync": False,
+        "eotfs": [], "colorimetry": [], "max_luminance": None, "blocks": len(data) // 128,
+    }
+    word = int.from_bytes(data[8:10], "big")
+    edid["manufacturer"] = "".join(chr(((word >> s) & 0x1F) + 64) for s in (10, 5, 0))
+    for off in (54, 72, 90, 108):
+        desc = data[off:off + 18]
+        if desc[0:2] == b"\x00\x00":
+            if desc[3] == 0xFC:
+                edid["name"] = desc[5:18].split(b"\n")[0].decode("ascii", "replace").strip()
+        else:
+            mode = _dtd(desc)
+            if mode:
+                edid["modes"].append(mode)
+
+    for start in range(128, len(data) - 127, 128):
+        block = data[start:start + 128]
+        if block[0] != 0x02:  # only CTA-861 extensions
+            continue
+        dtd_start = block[2] or 127
+        pos = 4
+        while pos < min(dtd_start, 127):
+            header = block[pos]
+            tag, length = header >> 5, header & 0x1F
+            payload = block[pos + 1:pos + 1 + length]
+            pos += 1 + length
+            if tag == 1:  # audio
+                for i in range(0, len(payload) - 2, 3):
+                    fmt = (payload[i] >> 3) & 0x0F
+                    sad = {"format": AUDIO_FORMATS.get(fmt, f"format {fmt}"), "channels": (payload[i] & 7) + 1}
+                    if fmt == 10 and payload[i + 2] & 1:
+                        sad["atmos"] = True  # Dolby Atmos in Dolby Digital Plus (JOC)
+                    if fmt == 12 and payload[i + 2] & 1:
+                        sad["atmos"] = True  # Dolby Atmos in TrueHD
+                    edid["audio"].append(sad)
+            elif tag == 2:  # video
+                for b in payload:
+                    edid["vics"].append(b & 0x7F if 129 <= b <= 192 else b)
+            elif tag == 3 and length >= 3:  # vendor-specific
+                oui = int.from_bytes(payload[0:3], "little")
+                if oui == 0x000C03:
+                    edid["hdmi_vsdb"] = True
+                    if length >= 7 and payload[6]:
+                        edid["max_tmds_mhz"] = max(edid["max_tmds_mhz"] or 0, payload[6] * 5)
+                elif oui == 0xC45DD8:
+                    _parse_hf(edid, payload[3:])
+                elif oui == 0x00001A:
+                    edid["freesync"] = True
+            elif tag == 7 and length >= 1:  # extended tag
+                ext, body = payload[0], payload[1:]
+                if ext == 5 and body:
+                    names = ["xvYCC601", "xvYCC709", "sYCC601", "opYCC601", "opRGB", "BT2020cYCC", "BT2020YCC", "BT2020RGB"]
+                    edid["colorimetry"] = [n for bit, n in enumerate(names) if body[0] & (1 << bit)]
+                elif ext == 6 and body:
+                    names = ["SDR", "HDR (traditional)", "HDR10 (PQ)", "HLG"]
+                    edid["eotfs"] = [n for bit, n in enumerate(names) if body[0] & (1 << bit)]
+                    if len(body) >= 3 and body[2]:
+                        edid["max_luminance"] = round(50 * 2 ** (body[2] / 32))
+                elif ext == 14:
+                    for b in body:
+                        edid["vics_420_only"].append(b & 0x7F if 129 <= b <= 192 else b)
+                elif ext == 0x79 and len(body) >= 3:  # HF-SCDB: same fields as the HF-VSDB
+                    _parse_hf(edid, body[2:])
+        for off in range(dtd_start, 127 - 17, 18):
+            if block[off:off + 2] == b"\x00\x00":
+                break
+            mode = _dtd(block[off:off + 18])
+            if mode:
+                edid["modes"].append(mode)
+
+    for vic in edid["vics"] + edid["vics_420_only"]:
+        if vic in VICS:
+            edid["modes"].append(VICS[vic])
+    return edid
+
+
+def _parse_hf(edid, p):
+    """HDMI Forum fields, starting at the version byte."""
+    if len(p) >= 2 and p[1]:
+        edid["max_tmds_mhz"] = max(edid["max_tmds_mhz"] or 0, p[1] * 5)
+    if len(p) >= 4:
+        edid["max_frl"] = FRL_RATES.get(p[3] >> 4, f"code {p[3] >> 4}")
+    if len(p) >= 5:
+        edid["allm"] = bool(p[4] & 0x02)
+    if len(p) >= 7:
+        vrr_min = p[5] & 0x3F
+        vrr_max = ((p[5] & 0xC0) << 2) | p[6]
+        if vrr_min:
+            edid["vrr"] = (vrr_min, vrr_max or None)
+
+
+# --------------------------------------------------------------------------
+# modetest (libdrm) output: the modes and properties the kernel driver offers
+# --------------------------------------------------------------------------
+
+def parse_modetest(text):
+    connectors, current, prop = [], None, None
+    in_connectors = False
+    for line in text.splitlines():
+        if line.startswith("Connectors:"):
+            in_connectors = True
+            continue
+        if line.startswith(("Encoders:", "CRTCs:", "Planes:", "Frame buffers:")):
+            in_connectors = False
+            continue
+        if not in_connectors:
+            continue
+        m = re.match(r"^(\d+)\s+(\d+)\s+(connected|disconnected|unknown)\s+(\S+)", line)
+        if m:
+            current = {"id": int(m.group(1)), "status": m.group(3), "name": m.group(4), "modes": [], "props": {}}
+            connectors.append(current)
+            prop = None
+            continue
+        if current is None:
+            continue
+        m = re.match(r"^\s+#\d+\s+(\d+)x(\d+)(i?)\S*\s+([\d.]+)\s.*?(?:type:\s*(.*))?$", line)
+        if m:
+            current["modes"].append({"w": int(m.group(1)), "h": int(m.group(2)), "interlaced": bool(m.group(3)),
+                                     "hz": float(m.group(4)), "type": (m.group(5) or "").strip()})
+            continue
+        m = re.match(r"^\t(\d+) ([^:\t]+):\s*$", line)
+        if m:
+            prop = m.group(2).strip()
+            current["props"][prop] = None
+            continue
+        m = re.match(r"^\t\tvalue:\s*(.*)$", line)
+        if m and prop:
+            current["props"][prop] = m.group(1).strip() or "blob"
+    return connectors
+
+
+def has_mode(modes, w, h, hz):
+    return any(m[0] == w and m[1] == h and abs(m[2] - hz) < 1.0 for m in modes)
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def run(cmd, timeout=30, env=None):
+    """Run a command; return (returncode, stdout, stderr), or None if it's not installed."""
+    exe = shutil.which(cmd[0], path=TOOL_PATH) if not os.path.isabs(cmd[0]) else cmd[0]
+    if not exe or not os.path.exists(exe):
+        return None
+    try:
+        p = subprocess.run([exe] + cmd[1:], capture_output=True, text=True, timeout=timeout,
+                           env=env, errors="replace")
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        return 124, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), "timed out"
+    except OSError as e:
+        return 126, "", str(e)
+
+
+def read(path, default=""):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace").strip().strip("\0")
+    except OSError:
+        return default
+
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def fmt_mode(w, h, hz):
+    return f"{w}x{h}@{hz:g}"
+
+
+def kiosk_uid():
+    try:
+        import pwd
+        return pwd.getpwnam(KIOSK_USER).pw_uid
+    except (KeyError, ImportError):
+        return None
+
+
+class Report:
+    def __init__(self, color):
+        self.lines, self.raw, self.verdicts = [], [], []
+        self.color = color
+        self.failed = False
+
+    def section(self, title):
+        self.lines.append(("section", title))
+
+    def item(self, status, label, detail=""):
+        if status == FAIL:
+            self.failed = True
+        self.lines.append((status, label, detail))
+
+    def verdict(self, status, label, detail=""):
+        if status == FAIL:
+            self.failed = True
+        self.verdicts.append((status, label, detail))
+
+    def add_raw(self, title, text):
+        self.raw.append((title, text.rstrip() if text else "(nothing)"))
+
+    def _tag(self, status, color):
+        tag = f"[{status:^4}]"
+        if not color:
+            return tag
+        code = {OK: "32", WARN: "33", FAIL: "31", INFO: "36"}[status]
+        return f"\033[{code}m{tag}\033[0m"
+
+    def render(self, color):
+        out = []
+        for entry in self.lines:
+            if entry[0] == "section":
+                out += ["", f"== {entry[1]} =="]
+            else:
+                status, label, detail = entry
+                out.append(f"  {self._tag(status, color)} {label}" + (f": {detail}" if detail else ""))
+        out += ["", "== Summary =="]
+        order = ["H.265", "AV1", "H.264", "4K60", "1440p120", "4K120", "HDR", "VRR", "Ethernet", "Surround", "Controllers"]
+        rank = lambda v: next((i for i, k in enumerate(order) if v[1].startswith(k)), len(order))
+        for status, label, detail in sorted(self.verdicts, key=rank):
+            out.append(f"  {self._tag(status, color)} {label}" + (f": {detail}" if detail else ""))
+        return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
+# Checks
+# --------------------------------------------------------------------------
+
+def check_system(r, state):
+    r.section("Board and software")
+    model = read("/proc/device-tree/model") or "unknown"
+    r.item(INFO, "Board", model)
+    if "RK3588" not in model.upper() and "ORANGE PI 5" not in model.upper():
+        r.item(WARN, "This doesn't look like an RK3588 board", "the results below may not apply")
+    release = os.uname().release
+    vendor = "vendor" in release or release.startswith(("5.", "6.1."))
+    state["vendor_kernel"] = vendor
+    image = "4K120 image (Rockchip's vendor kernel)" if vendor else "main image (mainline kernel)"
+    r.item(INFO, "Kernel", f"{release} -> {image}")
+    mem = re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo"))
+    if mem:
+        r.item(INFO, "Memory", f"{int(mem.group(1)) // 1024} MB")
+    pkgs = run(["dpkg-query", "-W", "-f=${Package} ${Version}\\n", "opennow*"])
+    if pkgs and pkgs[0] == 0 and pkgs[1].strip():
+        r.item(INFO, "OpenNOW package", pkgs[1].strip().splitlines()[0])
+    temps = [int(t) / 1000 for t in (read(p) for p in glob.glob("/sys/class/thermal/thermal_zone*/temp")) if t.lstrip("-").isdigit()]
+    if temps:
+        hottest = max(temps)
+        r.item(WARN if hottest >= 80 else OK, "Hottest temperature sensor", f"{hottest:.0f} C"
+               + (" (add a heatsink or fan)" if hottest >= 80 else ""))
+    if os.geteuid() != 0:
+        r.item(WARN, "Not running as root", "some checks need root; run it as root for full results")
+
+
+def check_kiosk(r, state):
+    r.section("OpenNOW kiosk and GPU")
+    active = run(["systemctl", "is-active", "opennow-kiosk.service"])
+    status = (active[1].strip() or "not running") if active else "systemctl missing"
+    r.item(OK if status == "active" else FAIL, "Kiosk service", status)
+    sway = run(["pgrep", "-u", KIOSK_USER, "-x", "sway"])
+    r.item(OK if sway and sway[0] == 0 else WARN, "sway compositor running", "yes" if sway and sway[0] == 0 else "no")
+
+    drivers = {}
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]")):
+        drv = os.path.basename(os.path.realpath(os.path.join(card, "device", "driver")))
+        drivers[os.path.basename(card)] = drv
+    r.item(INFO, "DRM devices", ", ".join(f"{c} ({d})" for c, d in drivers.items()) or "none")
+    gpu = [d for d in drivers.values() if d in ("panthor", "panfrost", "mali")]
+    if "panthor" in gpu or "panfrost" in gpu:
+        r.item(OK, "GPU driver", f"{gpu[0]} (open driver, works with Mesa)")
+    elif gpu:
+        r.item(FAIL, "GPU driver", f"{gpu[0]} (Arm's closed driver; Mesa needs Panthor: check the panthor overlay in /boot/armbianEnv.txt)")
+    else:
+        r.item(FAIL, "GPU driver", "no Mali GPU driver loaded")
+    state["gpu_ok"] = bool(set(gpu) & {"panthor", "panfrost"})
+
+    journal = run(["journalctl", "-b", "-u", "opennow-kiosk.service", "--no-pager", "-o", "cat"], timeout=30)
+    text = journal[1] if journal else ""
+    r.add_raw("Kiosk journal (this boot, last 150 lines)", "\n".join(text.splitlines()[-150:]))
+    if "using OpenGL ES, HDR off" in text:
+        r.item(WARN, "Renderer", "sway fell back to OpenGL ES, so HDR is off (Vulkan failed; see the kiosk journal)")
+        state["renderer"] = "gles2"
+    elif text:
+        r.item(OK, "Renderer", "Vulkan (no fallback logged this boot)")
+        state["renderer"] = "vulkan"
+    else:
+        state["renderer"] = None
+
+    uid = kiosk_uid()
+    socks = glob.glob(f"/run/user/{uid}/sway-ipc.*.sock") if uid is not None else []
+    state["sway_outputs"] = []
+    if socks:
+        res = run(["swaymsg", "-s", socks[0], "-t", "get_outputs", "-r"], timeout=15)
+        if res and res[0] == 0:
+            r.add_raw("swaymsg -t get_outputs", res[1])
+            try:
+                state["sway_outputs"] = json.loads(res[1])
+            except json.JSONDecodeError:
+                pass
+    for out in state["sway_outputs"]:
+        mode = out.get("current_mode") or {}
+        cur = f"{mode.get('width')}x{mode.get('height')}@{(mode.get('refresh') or 0) / 1000:g}"
+        extra = [f"{k}={out[k]}" for k in sorted(out) if any(s in k for s in ("hdr", "bit_depth", "adaptive_sync", "color"))]
+        r.item(INFO, f"Screen {out.get('name')} now", cur + (" (" + ", ".join(extra) + ")" if extra else ""))
+
+
+def check_decoders(r, state):
+    r.section("Video decoders")
+    names = []
+    for dev in sorted(glob.glob("/sys/class/video4linux/video*")):
+        names.append(f"/dev/{os.path.basename(dev)} {read(os.path.join(dev, 'name'))}")
+    r.item(INFO, "V4L2 video devices", "; ".join(names) if names else "none")
+    if os.path.exists("/dev/mpp_service"):
+        r.item(INFO, "Rockchip MPP", "/dev/mpp_service present (vendor kernel decode path)")
+    elif state.get("vendor_kernel"):
+        r.item(FAIL, "Rockchip MPP", "vendor kernel but no /dev/mpp_service")
+
+    state["codecs"] = {}
+    if not os.path.exists(STREAMER):
+        r.item(FAIL, "Decoder probe", f"{STREAMER} not found")
+        return
+    uid = kiosk_uid()
+    env = {"PATH": TOOL_PATH, "LD_LIBRARY_PATH": STREAMER_LIBS}
+    cmd = [STREAMER]
+    if uid is not None and os.geteuid() == 0:
+        runtime = f"/run/user/{uid}"
+        env["XDG_RUNTIME_DIR"] = runtime
+        sockets = sorted(os.path.basename(p) for p in glob.glob(f"{runtime}/wayland-*") if not p.endswith(".lock"))
+        if sockets:
+            env["WAYLAND_DISPLAY"] = sockets[0]
+        cmd = ["runuser", "-u", KIOSK_USER, "--", "env"] + [f"{k}={v}" for k, v in env.items()] + [STREAMER]
+    try:
+        p = subprocess.run(cmd if os.path.isabs(cmd[0]) else [shutil.which(cmd[0], path=TOOL_PATH) or cmd[0]] + cmd[1:],
+                           input='{"id":"hello","type":"hello","protocolVersion":8}\n',
+                           capture_output=True, text=True, timeout=90, env=env, errors="replace")
+        first = p.stdout.splitlines()[0] if p.stdout.strip() else ""
+        r.add_raw("Decoder probe (opennow-streamer hello)", first + "\n--- stderr ---\n" + p.stderr[-4000:])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        r.item(FAIL, "Decoder probe", f"opennow-streamer didn't answer ({e})")
+        return
+    try:
+        backends = json.loads(first).get("capabilities", {}).get("videoBackends", [])
+    except (json.JSONDecodeError, AttributeError):
+        r.item(FAIL, "Decoder probe", "opennow-streamer gave no capability report (see the saved log)")
+        return
+    for backend in backends:
+        if backend.get("backend") in ("mediacodec",):
+            continue
+        for codec in backend.get("codecs", []):
+            name = codec.get("codec")
+            label = f"{backend.get('backend')} {name}"
+            if codec.get("available"):
+                dims = codec.get("maxDecodeDimensions") or {}
+                bits = []
+                if dims:
+                    bits.append(f"up to {dims.get('width')}x{dims.get('height')}")
+                if codec.get("hdrSupported"):
+                    bits.append("10-bit HDR")
+                r.item(OK, label, ", ".join(bits) or "available")
+                best = state["codecs"].setdefault(name, {"available": True, "hdr": False, "backends": []})
+                best["hdr"] = best["hdr"] or bool(codec.get("hdrSupported"))
+                best["backends"].append(backend.get("backend"))
+            else:
+                r.item(INFO, label, f"not usable: {codec.get('reason') or backend.get('reason') or 'no reason given'}")
+
+
+def find_hdmi(r, state):
+    """Collect what the kernel and the TV report for each HDMI connector."""
+    res = run(["modetest", "-M", "rockchip", "-c"], timeout=30)
+    if not res or res[0] != 0 or "Connectors:" not in res[1]:
+        res = run(["modetest", "-c"], timeout=30) or res
+    connectors = parse_modetest(res[1]) if res and res[0] == 0 else []
+    if res:
+        r.add_raw("modetest -c", res[1] + ("\n" + res[2] if res[2] else ""))
+    else:
+        r.add_raw("modetest -c", "modetest is not installed (Debian package libdrm-tests)")
+    hdmi = []
+    for path in sorted(glob.glob("/sys/class/drm/card*-HDMI-A-*")):
+        name = os.path.basename(path).split("-", 1)[1]
+        edid_bytes = read_bytes(os.path.join(path, "edid"))
+        entry = {"name": name, "status": read(os.path.join(path, "status")), "edid": parse_edid(edid_bytes),
+                 "kernel_modes": [], "props": {}}
+        conn = next((c for c in connectors if c["name"] == name), None)
+        if conn:
+            entry["kernel_modes"] = [(m["w"], m["h"], m["hz"]) for m in conn["modes"] if not m["interlaced"]]
+            entry["props"] = conn["props"]
+        if not entry["kernel_modes"]:
+            # Without modetest, sway's view of the connector lists the same modes.
+            out = next((o for o in state.get("sway_outputs", []) if o.get("name") == name), None)
+            if out:
+                entry["kernel_modes"] = [(m["width"], m["height"], round(m["refresh"] / 1000, 2))
+                                         for m in out.get("modes", []) if m.get("refresh")]
+        if edid_bytes:
+            dec = run(["edid-decode", os.path.join(path, "edid")], timeout=20)
+            r.add_raw(f"edid-decode {name}", dec[1] if dec else edid_bytes.hex())
+        hdmi.append(entry)
+    state["hdmi"] = hdmi
+    return hdmi
+
+
+def check_hdmi(r, state):
+    r.section("HDMI and the TV")
+    hdmi = find_hdmi(r, state)
+    if not hdmi:
+        r.item(FAIL, "HDMI outputs", "the kernel shows no HDMI connector")
+        return
+    connected = [h for h in hdmi if h["status"] == "connected"]
+    for h in hdmi:
+        r.item(OK if h["status"] == "connected" else INFO, h["name"], h["status"] or "unknown")
+    if not connected:
+        r.item(FAIL, "TV", "no HDMI port sees a TV; check the cable and that the TV is on")
+        return
+    tv = connected[0]
+    state["tv"] = tv
+    if len(connected) > 1:
+        r.item(INFO, "Several screens connected", f"reporting on {tv['name']}")
+    edid = tv["edid"]
+    if not edid:
+        r.item(FAIL, "TV EDID", "the TV's EDID couldn't be read (try another cable or HDMI port)")
+    else:
+        r.item(INFO, "TV", f"{edid['name'] or 'unnamed'} (maker code {edid['manufacturer']}, {edid['blocks']} EDID blocks)")
+        if edid["max_frl"]:
+            r.item(OK, "TV HDMI 2.1 FRL (on this TV port)", f"up to {edid['max_frl']}")
+        else:
+            r.item(WARN, "TV HDMI 2.1 FRL (on this TV port)",
+                   "none advertised; use one of the TV's HDMI 2.1 ports (4K120 needs FRL) and turn on its enhanced HDMI format")
+        if edid["max_tmds_mhz"]:
+            r.item(INFO, "TV max TMDS rate", f"{edid['max_tmds_mhz']} MHz")
+        r.item(OK if edid["eotfs"] and "HDR10 (PQ)" in edid["eotfs"] else WARN, "TV HDR formats",
+               ", ".join(edid["eotfs"]) or "no HDR block (enable HDR / enhanced format on this TV input)")
+        if edid["max_luminance"]:
+            r.item(INFO, "TV peak brightness hint", f"about {edid['max_luminance']} nits")
+        r.item(OK if "BT2020RGB" in edid["colorimetry"] or "BT2020YCC" in edid["colorimetry"] else INFO,
+               "TV colour spaces", ", ".join(edid["colorimetry"]) or "none listed")
+        if edid["vrr"]:
+            lo, hi = edid["vrr"]
+            r.item(OK, "TV VRR range", f"{lo}-{hi or '?'} Hz")
+        else:
+            r.item(INFO, "TV VRR range", "none in the HDMI 2.1 block" + (" (AMD FreeSync block present)" if edid["freesync"] else ""))
+        r.item(INFO, "TV game mode (ALLM)", "yes" if edid["allm"] else "no")
+        tv_modes = edid["modes"]
+        for w, h, hz in ((3840, 2160, 60), (2560, 1440, 120), (3840, 2160, 120)):
+            listed = has_mode(tv_modes, w, h, hz)
+            note = ""
+            if listed and (w, h, hz) == (3840, 2160, 120) and 118 in edid["vics_420_only"]:
+                note = " (4:2:0 only)"
+            r.item(INFO, f"TV lists {fmt_mode(w, h, hz)}", ("yes" + note) if listed else "no")
+
+    km = tv["kernel_modes"]
+    if km:
+        best = sorted(km, key=lambda m: (m[0] * m[1], m[2]), reverse=True)
+        by_res = {}
+        for w, h, hz in best:
+            by_res.setdefault((w, h), []).append(hz)
+        listing = "; ".join(f"{w}x{h} @ " + "/".join(f"{x:g}" for x in sorted(set(v), reverse=True))
+                            for (w, h), v in list(by_res.items())[:8])
+        r.item(INFO, "Modes the driver offers", listing)
+    else:
+        r.item(WARN, "Modes the driver offers", "unknown (modetest gave no mode list)")
+    props = tv["props"]
+    if props:
+        for prop in ("Colorspace", "HDR_OUTPUT_METADATA", "max bpc", "vrr_capable"):
+            present = prop in props
+            value = props.get(prop)
+            if prop == "vrr_capable":
+                r.item(OK if value == "1" else INFO, "Kernel VRR support", "yes" if value == "1" else ("no" if present else "property missing"))
+            else:
+                r.item(OK if present else WARN, f"Kernel property {prop}", "present" + (f" (value {value})" if value and value != "blob" else "") if present else "missing")
+
+    # Verdicts for the modes Scott cares about.
+    for w, h, hz, label in ((3840, 2160, 60, "4K60"), (2560, 1440, 120, "1440p120"), (3840, 2160, 120, "4K120")):
+        if has_mode(km, w, h, hz):
+            r.verdict(OK, f"{label} output", "the driver offers it on this TV")
+        elif label == "1440p120" and edid and not has_mode(edid["modes"], w, h, hz):
+            r.verdict(WARN, f"{label} output", "the TV doesn't list it; sway may still set it as a custom mode")
+        elif label == "4K120":
+            why = ("needs the vendor (4K120) image" if not state.get("vendor_kernel")
+                   else "the vendor kernel didn't offer it: try the TV's other HDMI 2.1 ports and its enhanced HDMI setting")
+            r.verdict(WARN, f"{label} output", why)
+        else:
+            r.verdict(FAIL, f"{label} output", "the driver doesn't offer it on this TV")
+
+
+def check_network(r, state):
+    r.section("Network")
+    best = None
+    for path in sorted(glob.glob("/sys/class/net/*")):
+        iface = os.path.basename(path)
+        if iface == "lo" or not os.path.exists(os.path.join(path, "device")):
+            continue
+        wireless = os.path.exists(os.path.join(path, "wireless"))
+        oper = read(os.path.join(path, "operstate"))
+        speed = read(os.path.join(path, "speed"))
+        driver = os.path.basename(os.path.realpath(os.path.join(path, "device", "driver")))
+        addr = run(["ip", "-4", "-o", "addr", "show", "dev", iface])
+        ip = re.findall(r"inet (\S+)", addr[1]) if addr else []
+        speed_mbps = int(speed) if speed.lstrip("-").isdigit() and int(speed) > 0 else None
+        detail = f"{oper}, {f'{speed_mbps} Mb/s' if speed_mbps else 'no link speed'}, driver {driver}" + (f", {ip[0]}" if ip else "")
+        if wireless:
+            r.item(INFO, f"{iface} (Wi-Fi)", detail)
+            continue
+        if oper == "up" and speed_mbps:
+            status = OK if speed_mbps >= 1000 else WARN
+            r.item(status, f"{iface} (Ethernet)", detail + ("" if status == OK else " (expected 1000: check the cable or switch port)"))
+            if not best or speed_mbps > best:
+                best = speed_mbps
+        else:
+            r.item(INFO, f"{iface} (Ethernet)", detail)
+    try:
+        socket.setdefaulttimeout(5)
+        addrs = socket.getaddrinfo("play.geforcenow.com", 443, proto=socket.IPPROTO_TCP)
+        r.item(OK, "DNS lookup of play.geforcenow.com", addrs[0][4][0])
+    except OSError as e:
+        r.item(FAIL, "DNS lookup of play.geforcenow.com", str(e))
+    if best is None:
+        r.verdict(FAIL, "Ethernet", "no wired link up")
+    elif best >= 2500:
+        r.verdict(OK, "Ethernet", f"{best} Mb/s")
+    elif best >= 1000:
+        r.verdict(OK, "Ethernet", f"{best} Mb/s (Gigabit; GeForce NOW needs well under 100 Mb/s)")
+    else:
+        r.verdict(WARN, "Ethernet", f"{best} Mb/s, slower than the board's Gigabit port")
+
+
+def check_audio(r, state):
+    r.section("Audio")
+    cards = read("/proc/asound/cards")
+    hdmi_cards = [l.strip() for l in cards.splitlines() if re.match(r"^\s*\d+ \[", l) and "hdmi" in l.lower()]
+    r.item(OK if hdmi_cards else WARN, "HDMI sound card", "; ".join(hdmi_cards) or "none found in /proc/asound/cards")
+    r.add_raw("/proc/asound/cards", cards)
+    edid = (state.get("tv") or {}).get("edid")
+    if not edid:
+        r.verdict(INFO, "Surround audio", "unknown without the TV's EDID")
+        return
+    if not edid["audio"]:
+        r.item(WARN, "TV audio formats", "none listed (basic stereo only)")
+    for sad in edid["audio"]:
+        r.item(INFO, f"TV accepts {sad['format']}", f"up to {sad['channels']} channels" + (", Atmos" if sad.get("atmos") else ""))
+    pcm = max((s["channels"] for s in edid["audio"] if s["format"] == "PCM"), default=2)
+    if pcm >= 8:
+        r.verdict(OK, "Surround audio", "the TV (or its sound system) takes 7.1 PCM, the most GeForce NOW sends")
+    elif pcm >= 6:
+        r.verdict(OK, "Surround audio", "5.1 PCM")
+    else:
+        r.verdict(INFO, "Surround audio", f"the TV takes {pcm}-channel PCM, so OpenNOW plays stereo (a surround receiver or eARC soundbar would change this)")
+
+
+def parse_input_devices(text):
+    devices = []
+    for block in text.strip().split("\n\n"):
+        name = re.search(r'^N: Name="(.*)"', block, re.M)
+        handlers = re.search(r"^H: Handlers=(.*)$", block, re.M)
+        ident = re.search(r"^I: Bus=(\w+) Vendor=(\w+) Product=(\w+)", block, re.M)
+        if name and handlers:
+            devices.append({"name": name.group(1), "handlers": handlers.group(1).split(),
+                            "vendor": ident.group(2) if ident else "", "product": ident.group(3) if ident else ""})
+    return devices
+
+
+def check_controllers(r, state):
+    r.section("Controllers")
+    receivers = []
+    for dev in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        if read(os.path.join(dev, "idVendor")) == "2dc8":
+            receivers.append(f"{read(os.path.join(dev, 'product')) or 'unnamed'} (2dc8:{read(os.path.join(dev, 'idProduct'))})")
+    r.item(OK if receivers else INFO, "8BitDo USB devices", "; ".join(receivers) or "none (receivers in X-input mode show up as Microsoft Xbox controllers instead)")
+    pads = [d for d in parse_input_devices(read("/proc/bus/input/devices")) if any(h.startswith("js") for h in d["handlers"])]
+    for pad in pads:
+        r.item(OK, "Game controller", f"{pad['name']} ({pad['vendor']}:{pad['product']})")
+    if pads:
+        r.verdict(OK, "Controllers", f"{len(pads)} connected")
+    else:
+        r.verdict(WARN, "Controllers", "none seen: plug in the receivers and switch the controllers on, then run this again")
+
+
+def summarise(r, state):
+    codecs = state.get("codecs", {})
+    for name, label in (("h265", "H.265 hardware decode"), ("av1", "AV1 hardware decode"), ("h264", "H.264 hardware decode")):
+        c = codecs.get(name)
+        if c:
+            r.verdict(OK, label, "via " + "/".join(dict.fromkeys(c["backends"])) + (", 10-bit HDR" if c["hdr"] else ""))
+        elif name == "av1" and state.get("vendor_kernel"):
+            r.verdict(WARN, label, "not found on the vendor kernel; H.265 covers 4K120")
+        else:
+            r.verdict(FAIL, label, "OpenNOW found no hardware decoder")
+    tv = state.get("tv") or {}
+    edid = tv.get("edid") or {}
+    props = tv.get("props") or {}
+    hdr_tv = "HDR10 (PQ)" in edid.get("eotfs", [])
+    hdr_kernel = "Colorspace" in props and "HDR_OUTPUT_METADATA" in props
+    hdr_decode = (codecs.get("h265") or {}).get("hdr")
+    missing = [what for ok, what in ((hdr_tv, "the TV doesn't report HDR10 on this input"),
+                                     (hdr_kernel, "the kernel lacks the Colorspace/HDR metadata properties"),
+                                     (hdr_decode, "no 10-bit H.265 decoder"),
+                                     (state.get("renderer") != "gles2", "sway fell back to OpenGL ES")) if not ok]
+    r.verdict(OK if not missing else WARN, "HDR10", "all parts present" if not missing else "; ".join(missing))
+    vrr_tv = bool(edid.get("vrr")) or edid.get("freesync")
+    vrr_kernel = props.get("vrr_capable") == "1"
+    if vrr_tv and vrr_kernel:
+        r.verdict(OK, "VRR", "TV and driver both support it (the kiosk keeps it off for now)")
+    else:
+        r.verdict(INFO, "VRR", ("TV supports it but the driver doesn't (expected for now)" if vrr_tv
+                                else "the TV didn't report VRR on this input"))
+
+
+def kernel_log(r):
+    res = run(["dmesg"], timeout=15)
+    if res and res[0] == 0:
+        lines = [l for l in res[1].splitlines() if re.search(r"hdmi|frl|rkvdec|hantro|av1|mpp|panthor|mali|vop|stmmac|r8169|r8125|eth", l, re.I)]
+        r.add_raw("Kernel log (display, video, GPU, network lines)", "\n".join(lines[-200:]))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Arrival-day hardware check for the OpenNOW box (read-only).")
+    ap.add_argument("--no-save", action="store_true", help=f"don't save a copy under {LOG_DIR}")
+    ap.add_argument("--no-color", action="store_true", help="plain output")
+    args = ap.parse_args(argv)
+    color = sys.stdout.isatty() and not args.no_color and os.environ.get("NO_COLOR") is None
+
+    r = Report(color)
+    state = {}
+    print("OpenNOW box check: reading the hardware (takes up to a minute)...", flush=True)
+    for check in (check_system, check_kiosk, check_decoders, check_hdmi, check_network, check_audio, check_controllers):
+        try:
+            check(r, state)
+        except Exception as e:  # keep going: a partial report is still useful
+            r.item(FAIL, f"{check.__name__} crashed", repr(e))
+    try:
+        summarise(r, state)
+        kernel_log(r)
+    except Exception as e:
+        r.verdict(FAIL, "Summary crashed", repr(e))
+    print(r.render(color))
+
+    if not args.no_save:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(LOG_DIR, f"opennow-check-{stamp}.txt")
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"opennow-check {stamp}\n{r.render(False)}\n")
+                for title, text in r.raw:
+                    f.write(f"\n\n===== {title} =====\n{text}\n")
+            print(f"\nFull report with raw details saved to {path}")
+            print(f"Copy it to another computer with: scp root@opennow-box.local:{path} .")
+        except OSError as e:
+            print(f"\nCouldn't save the report ({e}); run as root to save it.")
+    return 1 if r.failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        print(f"opennow-check: internal error: {e!r}", file=sys.stderr)
+        sys.exit(2)
