@@ -4,8 +4,8 @@
 # Runs inside a Debian trixie ARM64 container (the image's base release). Debian
 # trixie ships sway 1.10, and HDR output arrived in sway 1.12 with wlroots 0.20,
 # so this builds those from source. wlroots and the libraries trixie has too old
-# a version of (wayland, wayland-protocols, libdrm, libxkbcommon) are linked
-# statically into sway, so nothing else on the system changes.
+# a version of (wayland, wayland-protocols, libdrm, libxkbcommon, pixman) are
+# linked statically into sway, so nothing else on the system changes.
 #
 # Usage: build-sway.sh <output dir>
 # Writes <output dir>/sway-hdr.tar.gz (files under /usr/local) and
@@ -34,10 +34,25 @@ git clone -q --depth 1 --branch "$wlroots_ref" \
   https://gitlab.freedesktop.org/wlroots/wlroots.git "$src/sway/subprojects/wlroots"
 
 cd "$src/sway"
+# wlroots 0.20 needs pixman 0.46 and trixie has 0.44. wlroots brings no wrap
+# for it, so add one for the newest 0.46 release.
+pixman_tag=$(git ls-remote --tags --refs https://gitlab.freedesktop.org/pixman/pixman.git 'pixman-0.46.*' |
+  sed 's|.*refs/tags/||' | sort -V | tail -n 1)
+[[ -n "$pixman_tag" ]] || { echo "Could not find a pixman 0.46 release" >&2; exit 1; }
+cat > subprojects/pixman.wrap <<WRAP
+[wrap-git]
+url = https://gitlab.freedesktop.org/pixman/pixman.git
+revision = $pixman_tag
+depth = 1
+
+[provide]
+pixman-1 = idep_pixman
+WRAP
 # default_library=static applies to the subprojects too: wlroots and any
 # library meson has to fetch end up inside the sway binary.
 meson setup build \
   --prefix=/usr/local --buildtype=release --wrap-mode=default \
+  --force-fallback-for=pixman-1 \
   -Ddefault_library=static \
   -Dman-pages=disabled -Dtray=disabled -Dgdk-pixbuf=disabled \
   -Dswaybar=false -Dswaynag=true -Ddefault-wallpaper=false \
