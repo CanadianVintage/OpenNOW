@@ -258,6 +258,51 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("the kernel lacks", v["HDR10"][1])
 
 
+PROFILE_LOG = """\
+1764670000000 [streamer] prepare_profile: {"codec":"H265","finalizedStreamingFeatures":{"bitDepth":1}}
+1764679000000 [shell] something: else
+1764679200000 [streamer] prepare_profile: {"codec":"H265","requestedStreamingFeatures":{"codec":2,"cloudGsync":true,"reflex":true},"finalizedStreamingFeatures":{"cloudGsync":true}}
+"""
+
+
+class CloudGsyncTests(unittest.TestCase):
+    def test_profile_log_keeps_the_newest_session(self):
+        at, evidence = check.parse_profile_log(PROFILE_LOG)
+        self.assertEqual(at, 1764679200000)
+        self.assertTrue(evidence["finalizedStreamingFeatures"]["cloudGsync"])
+        self.assertIsNone(check.parse_profile_log("no profile here"))
+
+    def test_pacing_log(self):
+        text = ("Sender frame pacing: metadata=correlated sender_paced=0 clock=capture-us; at most one unrecorded frame.\n"
+                "Sender frame pacing: metadata=correlated sender_paced=1 clock=capture-us; at most one unrecorded frame.")
+        self.assertEqual(check.parse_pacing_log(text), [0, 1])
+
+    def test_setting_follows_openNOW_rule(self):
+        self.assertFalse(check.gsync_setting({}))
+        self.assertTrue(check.gsync_setting({"enableCloudGsync": True}))
+        self.assertFalse(check.gsync_setting({"enableCloudGsync": True, "nativeCloudGsyncMode": "disabled"}))
+        self.assertTrue(check.gsync_setting({"enableCloudGsync": False, "nativeCloudGsyncMode": "forced"}))
+
+    def test_verdicts(self):
+        def profile(req, fin):
+            ev = {"requestedStreamingFeatures": {}, "finalizedStreamingFeatures": {}}
+            if req is not None:
+                ev["requestedStreamingFeatures"]["cloudGsync"] = req
+            if fin is not None:
+                ev["finalizedStreamingFeatures"]["cloudGsync"] = fin
+            return (0, ev)
+        self.assertEqual(check.gsync_verdict(True, profile(True, True), [])[0], check.OK)
+        status, detail = check.gsync_verdict(True, profile(True, None), [0, 1])
+        self.assertEqual(status, check.OK)
+        self.assertIn("sender_paced=1", detail)
+        self.assertEqual(check.gsync_verdict(True, profile(True, False), [0])[0], check.WARN)
+        self.assertEqual(check.gsync_verdict(True, profile(True, None), [0])[0], check.WARN)
+        self.assertEqual(check.gsync_verdict(True, profile(True, None), [])[0], check.INFO)
+        status, detail = check.gsync_verdict(False, None, [])
+        self.assertEqual(status, check.INFO)
+        self.assertIn("turn on Cloud G-Sync", detail)
+
+
 class SmokeTest(unittest.TestCase):
     def test_runs_anywhere(self):
         """On a machine with no board, every check reports instead of crashing."""
