@@ -176,7 +176,7 @@ pub(super) fn wait_ready(frame: &DmaBufFrame, timeout: Duration) -> Result<()> {
                 }
                 return Err(Error::backend(
                     Subsystem::Vulkan,
-                    format!("SAND DMA-BUF fence poll failed: {error}"),
+                    format!("DMA-BUF fence poll failed: {error}"),
                 ));
             }
             if result == 0 {
@@ -187,7 +187,7 @@ pub(super) fn wait_ready(frame: &DmaBufFrame, timeout: Duration) -> Result<()> {
             {
                 return Err(Error::unavailable(
                     Subsystem::Vulkan,
-                    "SAND DMA-BUF producer write fence poll returned an invalid descriptor state",
+                    "DMA-BUF producer write fence poll returned an invalid descriptor state",
                 ));
             }
             break;
@@ -196,10 +196,10 @@ pub(super) fn wait_ready(frame: &DmaBufFrame, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-struct ImportedBuffer {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    device: ash::Device,
+pub(super) struct ImportedBuffer {
+    pub(super) buffer: vk::Buffer,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) device: ash::Device,
 }
 
 impl Drop for ImportedBuffer {
@@ -259,7 +259,16 @@ pub(super) fn import(
         .objects
         .iter()
         .zip(&layout.buffer_sizes)
-        .map(|(object, &size)| import_buffer(instance, physical, device, object, size))
+        .map(|(object, &size)| {
+            import_buffer(
+                instance,
+                physical,
+                device,
+                object,
+                size,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(ImportedSandFrame {
         buffers,
@@ -268,12 +277,15 @@ pub(super) fn import(
     })
 }
 
-fn import_buffer(
+/// Imports one DMA-BUF object as a Vulkan buffer. Shared by the SAND and NV15
+/// routes, which both read the decoder's memory as raw bytes.
+pub(super) fn import_buffer(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     device: &ash::Device,
     object: &crate::DmaBufObject,
     size: u64,
+    usage: vk::BufferUsageFlags,
 ) -> Result<ImportedBuffer> {
     let mut external = vk::ExternalMemoryBufferCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -282,12 +294,12 @@ fn import_buffer(
             &vk::BufferCreateInfo::default()
                 .push_next(&mut external)
                 .size(size)
-                .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE),
             None,
         )
     }
-    .map_err(|error| vk_error("create SAND DMA-BUF buffer", error))?;
+    .map_err(|error| vk_error("create DMA-BUF buffer", error))?;
     let mut imported = ImportedBuffer {
         buffer,
         memory: vk::DeviceMemory::null(),
@@ -304,7 +316,7 @@ fn import_buffer(
             &mut properties,
         )
     }
-    .map_err(|error| vk_error("query SAND DMA-BUF memory properties", error))?;
+    .map_err(|error| vk_error("query DMA-BUF memory properties", error))?;
     let memory_type = find_memory_type(
         instance,
         physical,
@@ -316,7 +328,7 @@ fn import_buffer(
         return Err(Error::backend(
             Subsystem::Vulkan,
             format!(
-                "duplicate SAND DMA-BUF failed: {}",
+                "duplicate DMA-BUF failed: {}",
                 std::io::Error::last_os_error()
             ),
         ));
@@ -336,20 +348,23 @@ fn import_buffer(
             None,
         )
     }
-    .map_err(|error| vk_error("import SAND DMA-BUF memory", error))?;
+    .map_err(|error| vk_error("import DMA-BUF memory", error))?;
     std::mem::forget(fd);
     unsafe { device.bind_buffer_memory(buffer, imported.memory, 0) }
-        .map_err(|error| vk_error("bind SAND DMA-BUF buffer", error))?;
+        .map_err(|error| vk_error("bind DMA-BUF buffer", error))?;
     Ok(imported)
 }
 
-fn import_allocation_size(object: &crate::DmaBufObject, required_size: u64) -> Result<u64> {
+pub(super) fn import_allocation_size(
+    object: &crate::DmaBufObject,
+    required_size: u64,
+) -> Result<u64> {
     let size = unsafe { libc::lseek(object.fd, 0, libc::SEEK_END) };
     if size < 0 {
         return Err(Error::backend(
             Subsystem::Vulkan,
             format!(
-                "query SAND DMA-BUF allocation size failed: {}",
+                "query DMA-BUF allocation size failed: {}",
                 std::io::Error::last_os_error()
             ),
         ));
@@ -358,7 +373,7 @@ fn import_allocation_size(object: &crate::DmaBufObject, required_size: u64) -> R
         return Err(Error::backend(
             Subsystem::Vulkan,
             format!(
-                "reset SAND DMA-BUF offset failed: {}",
+                "reset DMA-BUF offset failed: {}",
                 std::io::Error::last_os_error()
             ),
         ));
@@ -1166,6 +1181,7 @@ mod tests {
                 framebuffer,
                 cpu: None,
                 sand: None,
+                nv15: None,
                 owned_input_views: Vec::new(),
                 frame: None,
             });

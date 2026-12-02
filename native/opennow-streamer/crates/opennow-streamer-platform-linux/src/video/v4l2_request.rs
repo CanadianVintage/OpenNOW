@@ -66,6 +66,16 @@ struct FrameSizeEnum {
 pub(super) struct RequestProbe {
     pub(super) detail: String,
     pub(super) max_dimensions: Option<[u32; 2]>,
+    /// The decoder can also write linear NV15, so 10-bit streams (HDR) can be
+    /// presented. Only H.265 is offered: it is what GeForce NOW sends for HDR
+    /// and what the RK3588's rkvdec decodes to NV15.
+    pub(super) ten_bit: bool,
+}
+
+const TEN_BIT_CAPTURE: u32 = u32::from_le_bytes(*b"NV15");
+
+fn ten_bit_capture(codec: VideoCodec, formats: &[u32]) -> bool {
+    codec == VideoCodec::H265 && formats.contains(&TEN_BIT_CAPTURE)
 }
 
 struct RequestDevice {
@@ -110,7 +120,7 @@ pub(super) fn probe(
             }
         };
         match inspect(&video, coded, (width, height), &media) {
-            Ok((capture, media)) => {
+            Ok((capture, formats, media)) => {
                 let max_dimensions = max_frame_size(
                     |frame_size| ioctl(video.file.as_raw_fd(), VIDIOC_ENUM_FRAMESIZES, frame_size),
                     coded,
@@ -124,6 +134,7 @@ pub(super) fn probe(
                         media.display()
                     ),
                     max_dimensions,
+                    ten_bit: ten_bit_capture(codec, &formats),
                 });
             }
             Err(error) => {
@@ -218,7 +229,7 @@ fn inspect(
     coded: u32,
     (width, height): (u32, u32),
     media_paths: &[PathBuf],
-) -> std::result::Result<(u32, PathBuf), String> {
+) -> std::result::Result<(u32, Vec<u32>, PathBuf), String> {
     let fd = video.file.as_raw_fd();
     let negotiated = set_format(
         fd,
@@ -269,7 +280,7 @@ fn inspect(
             Ok(Some(path.clone()))
         })();
         match result {
-            Ok(Some(path)) => return Ok((capture, path)),
+            Ok(Some(path)) => return Ok((capture, formats, path)),
             Ok(None) => {}
             Err(error) => {
                 if failures.len() < MAX_FAILURES {
@@ -554,6 +565,22 @@ mod tests {
             Some(format(b"NV12"))
         );
         assert_eq!(presentable_capture(&[]), None);
+    }
+
+    #[test]
+    fn ten_bit_is_offered_only_for_h265_with_linear_nv15_capture() {
+        let format = |name: &[u8; 4]| u32::from_le_bytes(*name);
+        // rkvdec lists both before it has seen a sequence header.
+        let rkvdec = [format(b"NV12"), format(b"NV15")];
+        assert!(ten_bit_capture(VideoCodec::H265, &rkvdec));
+        assert!(!ten_bit_capture(VideoCodec::H264, &rkvdec));
+        assert!(!ten_bit_capture(VideoCodec::Av1, &rkvdec));
+        assert!(!ten_bit_capture(VideoCodec::H265, &[format(b"NV12")]));
+        // The Raspberry Pi's SAND 10-bit layout is not unpacked.
+        assert!(!ten_bit_capture(
+            VideoCodec::H265,
+            &[format(b"NC12"), format(b"NC30")]
+        ));
     }
 
     #[test]

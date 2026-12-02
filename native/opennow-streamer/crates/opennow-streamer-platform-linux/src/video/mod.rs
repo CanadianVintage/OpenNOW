@@ -40,9 +40,11 @@ pub fn vaapi_color_support(codec: VideoCodec) -> VaapiColorSupport {
 pub(crate) use ffmpeg::{FfmpegDecoder, FfmpegMode};
 pub(crate) use v4l2::probe_v4l2_devices;
 
+/// Returns the decoder description, its largest picture size and whether it
+/// can also decode 10-bit (HDR) streams to a format the presenter unpacks.
 pub(crate) fn probe_v4l2_request(
     codec: VideoCodec,
-) -> std::result::Result<(String, Option<[u32; 2]>), String> {
+) -> std::result::Result<(String, Option<[u32; 2]>, bool), String> {
     #[cfg(feature = "ffmpeg")]
     {
         let device = v4l2_request::probe(codec, 1920, 1080)?;
@@ -50,6 +52,7 @@ pub(crate) fn probe_v4l2_request(
         Ok((
             format!("{}; {decoder}", device.detail),
             device.max_dimensions,
+            device.ten_bit,
         ))
     }
     #[cfg(not(feature = "ffmpeg"))]

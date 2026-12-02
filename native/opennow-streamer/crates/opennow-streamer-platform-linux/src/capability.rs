@@ -55,6 +55,29 @@ pub struct CapabilityReport {
     pub audio_outputs: Vec<BackendCapability>,
 }
 
+type RequestProbe = std::result::Result<(String, Option<[u32; 2]>, bool), String>;
+
+fn eight_bit(probe: &RequestProbe) -> std::result::Result<(String, Option<[u32; 2]>), String> {
+    probe
+        .as_ref()
+        .map(|(detail, dimensions, _)| (detail.clone(), *dimensions))
+        .map_err(Clone::clone)
+}
+
+/// The 10-bit entry shares the 8-bit probe: it is available when that decoder
+/// also writes linear NV15.
+fn ten_bit(probe: &RequestProbe) -> std::result::Result<(String, Option<[u32; 2]>), String> {
+    match probe {
+        Ok((detail, dimensions, true)) => {
+            Ok((format!("10-bit NV15 capture; {detail}"), *dimensions))
+        }
+        Ok(_) => {
+            Err("the request decoder offers no linear NV15 (10-bit) capture format".to_owned())
+        }
+        Err(error) => Err(error.clone()),
+    }
+}
+
 pub fn probe_video_capabilities() -> (Vec<BackendCapability>, PresentationCapability) {
     let v4l2_devices = probe_v4l2_devices();
     let v4l2 = if v4l2_devices.is_empty() {
@@ -90,22 +113,20 @@ pub fn probe_video_capabilities() -> (Vec<BackendCapability>, PresentationCapabi
         detail: "crate was built without the vulkan feature".to_owned(),
     };
 
+    let h264_request = probe_v4l2_request(VideoCodec::H264);
+    let h265_request = probe_v4l2_request(VideoCodec::H265);
+    let av1_request = probe_v4l2_request(VideoCodec::Av1);
     (
         vec![
             BackendCapability::from_probe("vaapi-h264", probe_vaapi()),
             BackendCapability::from_probe("v4l2-h264", v4l2),
+            BackendCapability::from_limited_probe("v4l2-request-h264", eight_bit(&h264_request)),
+            BackendCapability::from_limited_probe("v4l2-request-h265", eight_bit(&h265_request)),
             BackendCapability::from_limited_probe(
-                "v4l2-request-h264",
-                probe_v4l2_request(VideoCodec::H264),
+                "v4l2-request-10bit-h265",
+                ten_bit(&h265_request),
             ),
-            BackendCapability::from_limited_probe(
-                "v4l2-request-h265",
-                probe_v4l2_request(VideoCodec::H265),
-            ),
-            BackendCapability::from_limited_probe(
-                "v4l2-request-av1",
-                probe_v4l2_request(VideoCodec::Av1),
-            ),
+            BackendCapability::from_limited_probe("v4l2-request-av1", eight_bit(&av1_request)),
             BackendCapability::from_probe(
                 "vulkan-video-h264",
                 probe_ffmpeg_vulkan(VideoCodec::H264),
