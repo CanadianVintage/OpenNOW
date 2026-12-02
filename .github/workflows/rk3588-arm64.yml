@@ -2,7 +2,7 @@ name: RK3588 ARM64 build and test
 
 # Builds OpenNOW natively on GitHub's free ARM64 runners (public repos only),
 # runs the Rust and Qt test suites, and packages an ARM64 .deb and AppImage
-# for the Orange Pi 5 (RK3588S) streaming box.
+# for the Orange Pi 5 Max (RK3588) streaming box.
 #
 # This fork does not have the Blacksmith runners that upstream's workflows use,
 # so this workflow uses GitHub-hosted runners and standard caches instead.

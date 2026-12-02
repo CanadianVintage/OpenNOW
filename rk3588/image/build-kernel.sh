@@ -6,7 +6,7 @@
 # in place of the stock edge kernel.
 #
 # Usage: build-kernel.sh <output dir>
-# Environment: BOARD (default orangepi5), ARMBIAN_BUILD_REF (Armbian build
+# Environment: BOARD (default orangepi5-max), ARMBIAN_BUILD_REF (Armbian build
 # framework commit to use).
 #
 # Why: HDR needs the HDMI "Colorspace" connector property, which the RK3588
@@ -15,7 +15,7 @@ set -euo pipefail
 
 out=$(realpath -m "${1:?usage: build-kernel.sh <output dir>}")
 here=$(cd "$(dirname "$0")" && pwd)
-board=${BOARD:-orangepi5}
+board=${BOARD:-orangepi5-max}
 ref=${ARMBIAN_BUILD_REF:?set ARMBIAN_BUILD_REF to an armbian/build commit}
 work=${WORK_DIR:-$(mktemp -d)}
 
