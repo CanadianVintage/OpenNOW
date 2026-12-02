@@ -77,15 +77,22 @@ for url in "${urls[@]}"; do
   echo "Trying Armbian image: $url"
   if final=$(curl -fL --retry 3 -o "$work/download.img.xz" -w '%{url_effective}' "$url"); then
     name=$(basename "${final%%\?*}")
-    image_url=$final
+    # GitHub release downloads (Armbian's community builds) end on a signed
+    # storage URL that carries the file name only in its query string.
+    if [[ "$name" != *.img.xz && "$final" =~ filename%3D([^&]+\.img\.xz) ]]; then
+      name=${BASH_REMATCH[1]}
+    fi
+    image_url=$url
     break
   fi
 done
 [[ -n "$name" ]] || { echo "Could not download any Armbian image" >&2; exit 1; }
 [[ "$name" == *.img.xz ]] || name="armbian-$board.img.xz"
 mv "$work/download.img.xz" "$work/$name"
-echo "Downloaded $image_url"
-if curl -fsSL --retry 3 -o "$work/$name.sha" "$image_url.sha"; then
+echo "Downloaded $name from $image_url"
+# Armbian publishes the checksum next to the link we asked for (the .sha of a
+# release asset, or of the dl.armbian.com redirect).
+if curl -fsSL --retry 3 -o "$work/$name.sha" "$image_url.sha" && grep -Eq '^[0-9a-fA-F]{64}\b' "$work/$name.sha"; then
   (cd "$work" && awk -v f="$name" '{print $1"  "f}' "$name.sha" | sha256sum --check --strict)
 else
   echo "warning: no .sha checksum published for $name" >&2

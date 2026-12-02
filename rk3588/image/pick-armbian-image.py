@@ -27,7 +27,9 @@ def pattern(branch):
     # Armbian capitalises the board name in file names (Orangepi5, Orangepi5-max).
     # The underscores on both sides keep orangepi5 from matching orangepi5-max.
     return re.compile(
-        rf"Armbian_(?P<version>[0-9][0-9.]*)_{re.escape(BOARD)}_trixie_{re.escape(branch)}_[0-9.]+_minimal\.img\.xz$",
+        # Community-supported boards (the Orange Pi 5 Max) are published as
+        # Armbian_community_<version>-trunk.<n>_..., from GitHub releases.
+        rf"Armbian_(?:community_)?(?P<version>[0-9][0-9A-Za-z.-]*)_{re.escape(BOARD)}_trixie_{re.escape(branch)}_[0-9.]+_minimal\.img\.xz$",
         re.IGNORECASE,
     )
 
@@ -52,7 +54,7 @@ def version_key(entry):
         if isinstance(value, str):
             match = PATTERN.search(value)
             if match:
-                return tuple(int(p) for p in match["version"].split(".") if p.isdigit())
+                return tuple(int(p) for p in re.split(r"[^0-9]+", match["version"]) if p)
     return ()
 
 
