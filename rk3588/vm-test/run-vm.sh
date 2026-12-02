@@ -26,7 +26,7 @@ else
 fi
 
 # No virtual GPU: under full emulation the guest stalled in the virtio-gpu
-# driver, and cage runs on wlroots' headless backend in the test copy anyway.
+# driver, and sway runs on wlroots' headless backend in the test copy anyway.
 qemu-system-aarch64 -M virt "${accel[@]}" -smp 4 -m 4096 \
   -kernel "$work/vmlinuz" -initrd "$work/initrd.img" \
   -append "root=/dev/vda${root_part} rw console=ttyAMA0 systemd.show_status=1" \

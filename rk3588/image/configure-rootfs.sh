@@ -5,11 +5,18 @@ export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
 apt-get install -y --no-install-recommends \
-  cage \
   libegl1 libgles2 libgl1-mesa-dri mesa-vulkan-drivers \
   pipewire pipewire-pulse pipewire-alsa wireplumber \
   fonts-dejavu-core \
   /tmp/opennow.deb
+
+# The kiosk compositor: sway 1.12 with HDR, built by build-sway.sh (Debian
+# trixie's sway is too old for HDR). Install the libraries it links against,
+# then the binaries under /usr/local.
+mapfile -t sway_packages < <(grep -v '^\s*$' /tmp/sway/sway-runtime-packages.txt)
+apt-get install -y --no-install-recommends xkb-data "${sway_packages[@]}"
+tar -xzf /tmp/sway/sway-hdr.tar.gz -C /
+/usr/local/bin/sway --version
 
 # Switch to Armbian's "edge" kernel branch. Linux 7.0 added the RK3588's H.265
 # decoder (needed for 4K120 streams) and the HDMI PHY's FRL support; Armbian's
@@ -28,15 +35,27 @@ LINUXFAMILY=$(cut -d- -f4- <<<"$installed_kernel")
 BOARD=$(sed -n 's/^BOARD=//p' /etc/armbian-release /etc/armbian-image-release 2>/dev/null | head -n 1 | tr -d '"')
 BOARD=${BOARD:-unknown}
 echo "Installed kernel branch $BRANCH, family $LINUXFAMILY, board $BOARD"
-if [[ "$BRANCH" != "$kernel_branch" ]]; then
-  echo "Switching kernel branch from $BRANCH to $kernel_branch"
+# A kernel built by build-kernel.sh (Armbian's edge kernel plus the patches in
+# rk3588/image/kernel/, which HDR needs) replaces Armbian's packaged one when
+# the build provides it.
+custom_kernel=(/tmp/kernel/linux-image-"$kernel_branch"-*.deb)
+if [[ -e "${custom_kernel[0]}" ]]; then
+  echo "Installing the patched $kernel_branch kernel:"; ls /tmp/kernel
+  apt-get install -y --no-install-recommends --allow-downgrades /tmp/kernel/linux-*.deb
+  if [[ "$BRANCH" != "$kernel_branch" ]]; then
+    apt-get purge -y "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY"
+  fi
+  # Keep apt from replacing it with Armbian's unpatched build of the same branch.
+  apt-mark hold "linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY"
+elif [[ "$BRANCH" != "$kernel_branch" ]]; then
+  echo "Switching kernel branch from $BRANCH to $kernel_branch (no patched kernel provided: HDR stays off)"
   apt-get install -y --no-install-recommends \
     "linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY"
   apt-get purge -y "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY"
-  # The board support package (armbian-bsp-cli-$BOARD-$BRANCH) is left as it
-  # is: it holds board settings, not the kernel, and the edge variant ships the
-  # same files, so dpkg refuses to install it alongside.
 fi
+# The board support package (armbian-bsp-cli-$BOARD-$BRANCH) is left as it
+# is: it holds board settings, not the kernel, and the edge variant ships the
+# same files, so dpkg refuses to install it alongside.
 kver=$(dpkg-query -W -f='${Version}' "linux-image-$kernel_branch-$LINUXFAMILY")
 kernel_release=$(ls /lib/modules | sort -V | tail -n 1)
 echo "Kernel package $kver, kernel $kernel_release"

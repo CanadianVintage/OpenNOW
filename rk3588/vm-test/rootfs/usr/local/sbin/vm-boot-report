@@ -13,11 +13,8 @@ sleep "$settle"
   echo "kernel: $(uname -r)"
   echo "board_kernel: $(ls /lib/modules | grep -v -- '-arm64$' | sort -V | tail -n 1)"
   echo "kiosk_state: $(systemctl is-active opennow-kiosk.service)"
-  echo "cage_running: $(pgrep -x cage >/dev/null && echo yes || echo no)"
-  # OpenNOW is cage's child process (cage's own command line also names it).
-  cage_pid=$(pgrep -x cage | head -n 1)
-  child_args=$([[ -n "$cage_pid" ]] && ps -o args= --ppid "$cage_pid")
-  echo "opennow_running: $(grep -q opennow <<<"$child_args" && echo yes || echo no)"
+  echo "sway_running: $(pgrep -u gfn -x sway >/dev/null && echo yes || echo no)"
+  echo "opennow_running: $(pgrep -u gfn -x opennow-qt >/dev/null && echo yes || echo no)"
   echo "visl_loaded: $(lsmod | grep -q '^visl ' && echo yes || echo no)"
   echo "--- kiosk user processes ---"
   ps -u gfn -o pid,ppid,stat,etime,args 2>&1 | cut -c1-200
@@ -33,7 +30,8 @@ sleep "$settle"
   tail -n 20 /tmp/probe.err
   echo "--- screenshot ---"
   uid=$(id -u gfn)
-  if timeout 60 runuser -u gfn -- env XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY=wayland-0 \
+  socket=$(find "/run/user/$uid" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' -printf '%f\n' 2>/dev/null | sort | head -n 1)
+  if timeout 60 runuser -u gfn -- env XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY="${socket:-wayland-1}" \
        grim /tmp/vm-screen.png 2>&1 && cp /tmp/vm-screen.png "$out/screen.png"; then
     echo "screenshot: saved"
   else

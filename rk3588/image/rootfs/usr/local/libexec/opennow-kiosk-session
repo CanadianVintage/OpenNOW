@@ -1,0 +1,20 @@
+#!/bin/sh
+# Starts the OpenNOW kiosk session: sway with /etc/opennow/sway-kiosk.conf.
+#
+# HDR needs wlroots' Vulkan renderer. If sway can't start with it (for example
+# a GPU driver problem), fall back to the OpenGL ES renderer, which works in
+# SDR only. A renderer set from outside (WLR_RENDERER) is used as given.
+config=/etc/opennow/sway-kiosk.conf
+
+if [ -n "$WLR_RENDERER" ]; then
+  exec /usr/local/bin/sway --config "$config"
+fi
+
+started=$(date +%s)
+WLR_RENDERER=vulkan /usr/local/bin/sway --config "$config"
+status=$?
+if [ "$status" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 20 ]; then
+  echo "opennow-kiosk-session: sway failed with the Vulkan renderer (exit $status); using OpenGL ES, HDR off" >&2
+  exec env WLR_RENDERER=gles2 /usr/local/bin/sway --config "$config"
+fi
+exit "$status"

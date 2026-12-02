@@ -34,10 +34,89 @@ concurrency:
   group: rk3588-image-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Armbian build framework commit used for the patched kernel. Bump it to pick
+  # up newer edge kernels; the kernel is rebuilt when this or the patches change.
+  ARMBIAN_BUILD_REF: cce80b497bf11542e3170b12dae152f9d9bc3f6f
+  SWAY_REF: "1.12"
+  WLROOTS_REF: "0.20.1"
+
 jobs:
+  kernel:
+    name: Build patched edge kernel
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore kernel packages
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kernel
+          key: rk3588-kernel-${{ inputs.board || 'orangepi5' }}-${{ env.ARMBIAN_BUILD_REF }}-${{ hashFiles('rk3588/image/kernel/**', 'rk3588/image/build-kernel.sh') }}
+
+      - name: Free disk space for the kernel build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Build kernel with Armbian's framework
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          BOARD: ${{ inputs.board || 'orangepi5' }}
+          WORK_DIR: ${{ runner.temp }}/armbian
+        run: |
+          mkdir -p "$WORK_DIR"
+          bash rk3588/image/build-kernel.sh "$RUNNER_TEMP/kernel"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-kernel
+          path: ${{ runner.temp }}/kernel/*.deb
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  sway:
+    name: Build sway with HDR
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore sway build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sway
+          key: rk3588-sway-${{ env.SWAY_REF }}-${{ env.WLROOTS_REF }}-${{ hashFiles('rk3588/image/build-sway.sh') }}
+
+      - name: Build sway in Debian trixie
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/sway"
+          docker run --rm -e SWAY_REF -e WLROOTS_REF \
+            -v "$PWD/rk3588/image:/scripts:ro" -v "$RUNNER_TEMP/sway:/out" \
+            debian:trixie bash /scripts/build-sway.sh /out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-sway
+          path: ${{ runner.temp }}/sway/
+          retention-days: 14
+          if-no-files-found: error
+
   image:
     name: Build Orange Pi image
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    needs: [kernel, sway]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -73,6 +152,16 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/opennow
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk3588-kernel
+          path: ${{ runner.temp }}/kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk3588-sway
+          path: ${{ runner.temp }}/sway
+
       - name: Install image tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xz-utils e2fsprogs fdisk
 
@@ -83,7 +172,8 @@ jobs:
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
-          sudo BOARD="$BOARD" bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
+          sudo BOARD="$BOARD" SWAY_DIR="$RUNNER_TEMP/sway" KERNEL_DIR="$RUNNER_TEMP/kernel" \
+            bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
           ls -lh "$RUNNER_TEMP/image-out"
 
       - uses: actions/upload-artifact@v4

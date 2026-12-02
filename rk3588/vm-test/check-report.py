@@ -48,7 +48,7 @@ def main():
     checks = [
         ("Boot report written", bool(report), "the VM reached the report service"),
         ("Kiosk service active", field(report, "kiosk_state") == "active", field(report, "kiosk_state") or "no report"),
-        ("cage compositor running", field(report, "cage_running") == "yes", field(report, "cage_running") or "no report"),
+        ("sway compositor running", field(report, "sway_running") == "yes", field(report, "sway_running") or "no report"),
         ("OpenNOW running", field(report, "opennow_running") == "yes", field(report, "opennow_running") or "no report"),
         ("Screenshot taken", field(report, "screenshot") == "saved", field(report, "screenshot") or "no report"),
         ("Fake AV1 decoder (visl) loaded", field(report, "visl_loaded") == "yes", field(report, "visl_loaded") or "no report"),

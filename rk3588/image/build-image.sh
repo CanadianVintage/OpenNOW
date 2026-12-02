@@ -4,9 +4,13 @@
 #
 # Starts from an official Armbian minimal image (Debian trixie, mainline
 # "current" kernel), switches it to Armbian's newer "edge" kernel (Linux 7.0 or
-# later, for the RK3588 H.265 decoder), adds the OpenNOW .deb, the cage kiosk
+# later, for the RK3588 H.265 decoder), adds the OpenNOW .deb, the sway kiosk
 # compositor, Mesa GPU drivers, PipeWire audio and the files under rootfs/, then
 # compresses the result. Set KERNEL_BRANCH=current to keep the original kernel.
+#
+# SWAY_DIR must hold build-sway.sh's output. KERNEL_DIR, if set, holds
+# build-kernel.sh's patched kernel packages, which then replace Armbian's
+# packaged edge kernel (needed for HDR).
 #
 # Must run as root on an ARM64 Linux host (the chroot runs natively, no QEMU).
 # Set BOARD to another Armbian board name (such as orangepi5-plus) to build for
@@ -18,6 +22,8 @@ set -euo pipefail
 deb=$(realpath "$1")
 out=$(realpath -m "$2")
 image_url=${3:-}
+sway_dir=$(realpath "${SWAY_DIR:?set SWAY_DIR to build-sway.sh output}")
+kernel_dir=${KERNEL_DIR:+$(realpath "$KERNEL_DIR")}
 here=$(cd "$(dirname "$0")" && pwd)
 board=${BOARD:-orangepi5}
 work=$(mktemp -d)
@@ -37,6 +43,7 @@ trap cleanup EXIT
 [[ "$(id -u)" == 0 ]] || { echo "run as root" >&2; exit 1; }
 [[ "$(uname -m)" == aarch64 ]] || { echo "run on an ARM64 host" >&2; exit 1; }
 [[ -f "$deb" ]] || { echo "missing OpenNOW .deb: $deb" >&2; exit 1; }
+[[ -f "$sway_dir/sway-hdr.tar.gz" ]] || { echo "missing sway build in $sway_dir" >&2; exit 1; }
 mkdir -p "$out" "$mnt"
 
 # 1. Find the newest Armbian trixie/current minimal image for the board.
@@ -90,10 +97,15 @@ mv "$mnt/etc/resolv.conf" "$mnt/etc/resolv.conf.image" 2>/dev/null || true
 cp -L /etc/resolv.conf "$mnt/etc/resolv.conf"
 
 cp "$deb" "$mnt/tmp/opennow.deb"
+mkdir -p "$mnt/tmp/sway" "$mnt/tmp/kernel"
+cp "$sway_dir/sway-hdr.tar.gz" "$sway_dir/sway-runtime-packages.txt" "$mnt/tmp/sway/"
+if [[ -n "$kernel_dir" ]]; then
+  cp "$kernel_dir"/linux-*.deb "$mnt/tmp/kernel/"
+fi
 cp -r "$here/rootfs/." "$mnt/"
 cp "$here/configure-rootfs.sh" "$mnt/tmp/configure-rootfs.sh"
 chroot "$mnt" /usr/bin/env KERNEL_BRANCH="${KERNEL_BRANCH:-edge}" /bin/bash /tmp/configure-rootfs.sh
-rm -f "$mnt/tmp/opennow.deb" "$mnt/tmp/configure-rootfs.sh"
+rm -rf "$mnt/tmp/opennow.deb" "$mnt/tmp/configure-rootfs.sh" "$mnt/tmp/sway" "$mnt/tmp/kernel"
 
 rm -f "$mnt/etc/resolv.conf"
 mv "$mnt/etc/resolv.conf.image" "$mnt/etc/resolv.conf" 2>/dev/null || true

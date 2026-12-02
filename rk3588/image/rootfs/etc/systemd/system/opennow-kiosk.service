@@ -1,5 +1,5 @@
 [Unit]
-Description=OpenNOW kiosk (cage Wayland compositor on tty1)
+Description=OpenNOW kiosk (sway Wayland compositor on tty1)
 After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target
 Wants=network-online.target
 # The kiosk owns tty1, so no login prompt is started there.
@@ -22,9 +22,10 @@ StandardError=journal
 UtmpIdentifier=tty1
 UtmpMode=user
 Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_CURRENT_DESKTOP=sway
 Environment=QT_QPA_PLATFORM=wayland
 EnvironmentFile=-/etc/default/opennow-kiosk
-ExecStart=/usr/bin/cage -s -- /usr/bin/opennow-qt $OPENNOW_ARGS
+ExecStart=/usr/local/libexec/opennow-kiosk-session
 Restart=always
 RestartSec=3
 
