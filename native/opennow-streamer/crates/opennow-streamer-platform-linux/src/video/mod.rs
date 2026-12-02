@@ -7,6 +7,7 @@ mod cuda_probe;
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg;
 mod mediacodec;
+mod mpp;
 mod v4l2;
 pub(crate) use mediacodec::MediaCodecDecoder;
 pub use mediacodec::{MEDIACODEC_MAX_HEIGHT, MEDIACODEC_MAX_WIDTH, probe_mediacodec};
@@ -42,9 +43,15 @@ pub(crate) use v4l2::probe_v4l2_devices;
 
 /// Returns the decoder description, its largest picture size and whether it
 /// can also decode 10-bit (HDR) streams to a format the presenter unpacks.
+///
+/// On a Rockchip vendor kernel the same decoders are reached through MPP
+/// instead, and that is what this probes there.
 pub(crate) fn probe_v4l2_request(
     codec: VideoCodec,
 ) -> std::result::Result<(String, Option<[u32; 2]>, bool), String> {
+    if mpp::service_present() {
+        return mpp::probe(codec);
+    }
     #[cfg(feature = "ffmpeg")]
     {
         let device = v4l2_request::probe(codec, 1920, 1080)?;
@@ -117,6 +124,16 @@ pub(crate) fn open_v4l2(
     device: Option<PathBuf>,
 ) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(v4l2::V4l2Decoder::open(format, device)?))
+}
+
+/// Whether stateless decoding goes through Rockchip MPP rather than the V4L2
+/// request API on this system.
+pub(crate) fn uses_mpp() -> bool {
+    mpp::service_present()
+}
+
+pub(crate) fn open_mpp(codec: VideoCodec, format: StreamFormat) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(mpp::MppDecoder::open(codec, format)?))
 }
 
 #[cfg(feature = "vaapi")]

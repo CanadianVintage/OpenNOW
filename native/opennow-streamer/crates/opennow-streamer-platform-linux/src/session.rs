@@ -1548,6 +1548,9 @@ fn open_v4l2_request_decoder(
             "V4L2 request decode requires embedded Vulkan presentation and automatic media-device selection",
         ));
     }
+    if crate::video::uses_mpp() {
+        return crate::video::open_mpp(config.codec, format);
+    }
     #[cfg(feature = "ffmpeg")]
     {
         crate::video::FfmpegDecoder::open(
