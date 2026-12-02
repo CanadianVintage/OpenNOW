@@ -40,6 +40,8 @@ env:
   ARMBIAN_BUILD_REF: cce80b497bf11542e3170b12dae152f9d9bc3f6f
   SWAY_REF: "1.12"
   WLROOTS_REF: "0.20.1"
+  # rockchip-linux/mpp commit for the vendor-kernel image's video decoding.
+  MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
 
 jobs:
   kernel:
@@ -114,11 +116,53 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  mpp:
+    name: Build Rockchip MPP
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore MPP build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mpp
+          key: rk3588-mpp-${{ env.MPP_REF }}-${{ hashFiles('rk3588/image/build-mpp.sh') }}
+
+      - name: Build MPP in Debian trixie
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/mpp"
+          docker run --rm -e MPP_REF \
+            -v "$PWD/rk3588/image:/scripts:ro" -v "$RUNNER_TEMP/mpp:/out" \
+            debian:trixie bash /scripts/build-mpp.sh /out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-mpp
+          path: ${{ runner.temp }}/mpp/
+          retention-days: 14
+          if-no-files-found: error
+
   image:
-    name: Build Orange Pi image
-    needs: [kernel, sway]
+    # edge: Armbian's mainline kernel with the HDR patch (the default image).
+    # vendor: Rockchip's own kernel, which has HDMI 2.1 for 4K120.
+    name: Build Orange Pi image (${{ matrix.kernel }} kernel)
+    needs: [kernel, sway, mpp]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: edge
+            artifact: opennow-box-image
+          - kernel: vendor
+            artifact: opennow-box-image-vendor
     steps:
       - uses: actions/checkout@v4
         with:
@@ -162,6 +206,11 @@ jobs:
           name: rk3588-sway
           path: ${{ runner.temp }}/sway
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk3588-mpp
+          path: ${{ runner.temp }}/mpp
+
       - name: Install image tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xz-utils e2fsprogs fdisk
 
@@ -169,16 +218,18 @@ jobs:
         env:
           ARMBIAN_URL: ${{ inputs.armbian_url }}
           BOARD: ${{ inputs.board || 'orangepi5' }}
+          KERNEL_BRANCH: ${{ matrix.kernel }}
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
-          sudo BOARD="$BOARD" SWAY_DIR="$RUNNER_TEMP/sway" KERNEL_DIR="$RUNNER_TEMP/kernel" \
+          sudo BOARD="$BOARD" KERNEL_BRANCH="$KERNEL_BRANCH" SWAY_DIR="$RUNNER_TEMP/sway" \
+            MPP_DIR="$RUNNER_TEMP/mpp" KERNEL_DIR="$RUNNER_TEMP/kernel" \
             bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
           ls -lh "$RUNNER_TEMP/image-out"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opennow-box-image
+          name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/image-out/*
           compression-level: 0
           retention-days: 14

@@ -18,11 +18,19 @@ apt-get install -y --no-install-recommends xkb-data "${sway_packages[@]}"
 tar -xzf /tmp/sway/sway-hdr.tar.gz -C /
 /usr/local/bin/sway --version
 
+# Rockchip's MPP library, which OpenNOW decodes through on the vendor kernel.
+tar -xzf /tmp/mpp/mpp.tar.gz -C /
+ldconfig
+
 # Switch to Armbian's "edge" kernel branch. Linux 7.0 added the RK3588's H.265
 # decoder (needed for 4K120 streams) and the HDMI PHY's FRL support; Armbian's
 # "current" branch is still 6.x. This mirrors what armbian-config does when you
 # switch kernels: install the new branch's kernel and device trees, then remove
 # the old branch's.
+#
+# KERNEL_BRANCH=vendor installs Rockchip's own kernel (Linux 6.1) instead. It
+# has the HDMI 2.1 link training that 4K120 needs and that mainline lacks; its
+# video decoders are reached through MPP rather than V4L2.
 kernel_branch=${KERNEL_BRANCH:-edge}
 # Work out the installed branch and kernel family from the kernel package name
 # (linux-image-<branch>-<family>), since the release files don't always name them.
@@ -35,6 +43,12 @@ LINUXFAMILY=$(cut -d- -f4- <<<"$installed_kernel")
 BOARD=$(sed -n 's/^BOARD=//p' /etc/armbian-release /etc/armbian-image-release 2>/dev/null | head -n 1 | tr -d '"')
 BOARD=${BOARD:-unknown}
 echo "Installed kernel branch $BRANCH, family $LINUXFAMILY, board $BOARD"
+# The vendor kernel is packaged under the board family's own name (rk35xx for
+# the RK3588), the mainline branches under rockchip64.
+new_family=$LINUXFAMILY
+if [[ "$kernel_branch" == vendor ]]; then
+  new_family=${VENDOR_FAMILY:-rk35xx}
+fi
 # A kernel built by build-kernel.sh (Armbian's edge kernel plus the patches in
 # rk3588/image/kernel/, which HDR needs) replaces Armbian's packaged one when
 # the build provides it.
@@ -46,17 +60,17 @@ if [[ -e "${custom_kernel[0]}" ]]; then
     apt-get purge -y "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY"
   fi
   # Keep apt from replacing it with Armbian's unpatched build of the same branch.
-  apt-mark hold "linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY"
+  apt-mark hold "linux-image-$kernel_branch-$new_family" "linux-dtb-$kernel_branch-$new_family"
 elif [[ "$BRANCH" != "$kernel_branch" ]]; then
-  echo "Switching kernel branch from $BRANCH to $kernel_branch (no patched kernel provided: HDR stays off)"
+  echo "Switching kernel branch from $BRANCH to $kernel_branch"
   apt-get install -y --no-install-recommends \
-    "linux-image-$kernel_branch-$LINUXFAMILY" "linux-dtb-$kernel_branch-$LINUXFAMILY"
+    "linux-image-$kernel_branch-$new_family" "linux-dtb-$kernel_branch-$new_family"
   apt-get purge -y "linux-image-$BRANCH-$LINUXFAMILY" "linux-dtb-$BRANCH-$LINUXFAMILY"
 fi
 # The board support package (armbian-bsp-cli-$BOARD-$BRANCH) is left as it
 # is: it holds board settings, not the kernel, and the edge variant ships the
 # same files, so dpkg refuses to install it alongside.
-kver=$(dpkg-query -W -f='${Version}' "linux-image-$kernel_branch-$LINUXFAMILY")
+kver=$(dpkg-query -W -f='${Version}' "linux-image-$kernel_branch-$new_family")
 kernel_release=$(ls /lib/modules | sort -V | tail -n 1)
 echo "Kernel package $kver, kernel $kernel_release"
 ls -l /boot
@@ -67,6 +81,22 @@ done
 if [[ "$kernel_branch" == edge ]] && ! printf '7.0\n%s\n' "$kernel_release" | sort -C -V; then
   echo "The edge kernel ($kernel_release) is older than 7.0" >&2
   exit 1
+fi
+if [[ "$kernel_branch" == vendor ]]; then
+  # The vendor device tree drives the GPU with Arm's closed kbase driver by
+  # default. Mesa (and so sway's Vulkan renderer and OpenNOW's presenter)
+  # needs the open Panthor driver, which Armbian enables with an overlay.
+  # The full overlay name works whatever overlay_prefix the board sets: the
+  # boot script falls back to it when no prefixed name matches.
+  env_file=/boot/armbianEnv.txt
+  overlay=rockchip-rk3588-panthor-gpu
+  ls "/boot/dtb/rockchip/overlay/$overlay.dtbo"
+  if grep -q '^overlays=' "$env_file"; then
+    grep -q "^overlays=.*\b$overlay\b" "$env_file" || sed -i "s/^overlays=\(.*\)/overlays=\1 $overlay/" "$env_file"
+  else
+    echo "overlays=$overlay" >> "$env_file"
+  fi
+  echo "Boot environment:"; cat "$env_file"
 fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
