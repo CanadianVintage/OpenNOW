@@ -11,6 +11,10 @@ under that.
 3. Unzip the download. Inside is `opennow-box-orangepi5-<version>.img.xz`
    and its `.sha256` checksum.
 
+The same run also builds **opennow-box-image-vendor**
+(`opennow-box-orangepi5-vendor-<version>.img.xz`), the experimental 4K120
+image described in [4K120 image](#4k120-image-rockchips-kernel).
+
 The image is rebuilt automatically after every successful ARM64 build on `main`.
 You can also start a build by hand with **Run workflow**.
 
@@ -55,6 +59,7 @@ Useful commands once logged in:
 | OpenNOW | The GeForce NOW client, from this repository's ARM64 build |
 | `opennow-kiosk.service` | Logs in the locked-down `gfn` user on the TV and runs OpenNOW, restarting it if it closes |
 | `70-8bitdo.rules` | Gives OpenNOW full access to 8BitDo controllers and receivers |
+| `60-rockchip-media.rules` | On the vendor kernel, lets OpenNOW use the MPP video decoder |
 
 Armbian's "current" kernel is still Linux 6.x, so the build switches the image
 to Armbian's "edge" kernel. Linux 7.0 added the RK3588's H.265 decoder, which can
@@ -83,10 +88,30 @@ Over HDMI 2.0, 4K at 60Hz and 1440p at 120Hz only fit 8 bits per colour in
 RGB, so HDR there can show some banding. HDMI 2.1 (FRL) support in the kernel
 will lift that.
 
+## 4K120 image (Rockchip's kernel)
+
+Mainline Linux can't yet use the RK3588's HDMI 2.1 mode (FRL), so the main
+image tops out at 4K60 and 1440p120. Rockchip's own kernel (Linux 6.1, Armbian's
+"vendor" branch) can, and others have run 4K120 H.265 game streams on it. The
+vendor image is the main image built with `KERNEL_BRANCH=vendor`, which:
+
+- installs the vendor kernel instead of the edge one, and turns on the open
+  Panthor GPU driver (the `rockchip-rk3588-panthor-gpu` overlay in
+  `/boot/armbianEnv.txt`), which Mesa needs;
+- decodes through Rockchip's MPP library, built from source by `build-mpp.sh`,
+  because that kernel reaches the video decoders through `/dev/mpp_service`
+  rather than V4L2. OpenNOW picks MPP automatically when that device exists;
+- needs no HDR patch: the vendor HDMI driver already has the Colorspace
+  setting.
+
+4K120 is H.265 only (the AV1 decoder stops at 4K60), and it needs one of the
+TV's HDMI 2.1 ports. This image is untested on a real board so far.
+
 The image build lives in `rk3588/image/`. `build-kernel.sh` builds the patched
-kernel, `build-sway.sh` builds sway, `build-image.sh` puts the image together,
+kernel, `build-sway.sh` builds sway, `build-mpp.sh` builds Rockchip's MPP
+library, `build-image.sh` puts the image together,
 and `.github/workflows/rk3588-image.yml` runs them on GitHub's ARM64 machines.
-The kernel and sway builds are cached between runs.
+The kernel, sway and MPP builds are cached between runs.
 
 ## Virtual boot test
 

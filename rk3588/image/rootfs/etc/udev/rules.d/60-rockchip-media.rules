@@ -1,0 +1,5 @@
+# Rockchip vendor kernel: let the kiosk user (in the video group) reach the
+# MPP video decoder service and the DMA heaps it allocates pictures from. The
+# mainline kernel has neither device, so these rules do nothing there.
+KERNEL=="mpp_service", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"

@@ -8,9 +8,10 @@
 # compositor, Mesa GPU drivers, PipeWire audio and the files under rootfs/, then
 # compresses the result. Set KERNEL_BRANCH=current to keep the original kernel.
 #
-# SWAY_DIR must hold build-sway.sh's output. KERNEL_DIR, if set, holds
-# build-kernel.sh's patched kernel packages, which then replace Armbian's
-# packaged edge kernel (needed for HDR).
+# SWAY_DIR must hold build-sway.sh's output and MPP_DIR build-mpp.sh's.
+# KERNEL_DIR, if set, holds build-kernel.sh's patched kernel packages, which
+# then replace Armbian's packaged edge kernel (needed for HDR). Set
+# KERNEL_BRANCH=vendor for Rockchip's own kernel (HDMI 2.1, for 4K120).
 #
 # Must run as root on an ARM64 Linux host (the chroot runs natively, no QEMU).
 # Set BOARD to another Armbian board name (such as orangepi5-plus) to build for
@@ -23,6 +24,7 @@ deb=$(realpath "$1")
 out=$(realpath -m "$2")
 image_url=${3:-}
 sway_dir=$(realpath "${SWAY_DIR:?set SWAY_DIR to build-sway.sh output}")
+mpp_dir=$(realpath "${MPP_DIR:?set MPP_DIR to build-mpp.sh output}")
 kernel_dir=${KERNEL_DIR:+$(realpath "$KERNEL_DIR")}
 here=$(cd "$(dirname "$0")" && pwd)
 board=${BOARD:-orangepi5}
@@ -44,6 +46,7 @@ trap cleanup EXIT
 [[ "$(uname -m)" == aarch64 ]] || { echo "run on an ARM64 host" >&2; exit 1; }
 [[ -f "$deb" ]] || { echo "missing OpenNOW .deb: $deb" >&2; exit 1; }
 [[ -f "$sway_dir/sway-hdr.tar.gz" ]] || { echo "missing sway build in $sway_dir" >&2; exit 1; }
+[[ -f "$mpp_dir/mpp.tar.gz" ]] || { echo "missing MPP build in $mpp_dir" >&2; exit 1; }
 mkdir -p "$out" "$mnt"
 
 # 1. Find the newest Armbian trixie/current minimal image for the board.
@@ -97,15 +100,16 @@ mv "$mnt/etc/resolv.conf" "$mnt/etc/resolv.conf.image" 2>/dev/null || true
 cp -L /etc/resolv.conf "$mnt/etc/resolv.conf"
 
 cp "$deb" "$mnt/tmp/opennow.deb"
-mkdir -p "$mnt/tmp/sway" "$mnt/tmp/kernel"
+mkdir -p "$mnt/tmp/sway" "$mnt/tmp/kernel" "$mnt/tmp/mpp"
 cp "$sway_dir/sway-hdr.tar.gz" "$sway_dir/sway-runtime-packages.txt" "$mnt/tmp/sway/"
+cp "$mpp_dir/mpp.tar.gz" "$mnt/tmp/mpp/"
 if [[ -n "$kernel_dir" ]]; then
   cp "$kernel_dir"/linux-*.deb "$mnt/tmp/kernel/"
 fi
 cp -r "$here/rootfs/." "$mnt/"
 cp "$here/configure-rootfs.sh" "$mnt/tmp/configure-rootfs.sh"
 chroot "$mnt" /usr/bin/env KERNEL_BRANCH="${KERNEL_BRANCH:-edge}" /bin/bash /tmp/configure-rootfs.sh
-rm -rf "$mnt/tmp/opennow.deb" "$mnt/tmp/configure-rootfs.sh" "$mnt/tmp/sway" "$mnt/tmp/kernel"
+rm -rf "$mnt/tmp/opennow.deb" "$mnt/tmp/configure-rootfs.sh" "$mnt/tmp/sway" "$mnt/tmp/kernel" "$mnt/tmp/mpp"
 
 rm -f "$mnt/etc/resolv.conf"
 mv "$mnt/etc/resolv.conf.image" "$mnt/etc/resolv.conf" 2>/dev/null || true
@@ -115,7 +119,9 @@ trap - EXIT
 
 # 4. Compress.
 version=$(dpkg-deb -f "$deb" Version)
-final="$out/opennow-box-${board}-${version}.img"
+variant=""
+[[ "${KERNEL_BRANCH:-edge}" == edge ]] || variant="-${KERNEL_BRANCH}"
+final="$out/opennow-box-${board}${variant}-${version}.img"
 mv "$img" "$final"
 xz -T0 -6 "$final"
 (cd "$out" && sha256sum "$(basename "$final").xz" > "$(basename "$final").xz.sha256")
