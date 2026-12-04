@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexey Minnekhanov <alexeymin@minlexx.ru>
+Date: Sun, 11 Oct 2026 14:54:10 +0300
+Subject: [PATCH 123/260] MAINTAINERS: Add Alexey Minnekhanov as maintainer for
+ NT36672A panel
+
+List myself as maintainer of Novatek NT36672A panels driver
+to keep a close eye on it.
+
+Signed-off-by: Alexey Minnekhanov <alexeymin@minlexx.ru>
+Reviewed-by: Neil Armstrong <neil.armstrong@linaro.org>
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+Link: https://patch.msgid.link/20261011-nt36672a-panels-v3-9-9ea238627f8a@minlexx.ru
+(cherry picked from commit 46c59e358a47afe5f3de9df39d37f588c5f6dab9)
+---
+ MAINTAINERS | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index fc09759f6813..9c87943322c1 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -8542,6 +8542,7 @@ F:	drivers/gpu/drm/panel/panel-novatek-nt36532.c
+ 
+ DRM DRIVER FOR NOVATEK NT36672A PANELS
+ M:	Sumit Semwal <sumit.semwal@linaro.org>
++M:	Alexey Minnekhanov <alexeymin@minlexx.ru>
+ S:	Maintained
+ T:	git https://gitlab.freedesktop.org/drm/misc/kernel.git
+ F:	Documentation/devicetree/bindings/display/panel/novatek,nt36672a.yaml

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Wed, 14 Oct 2026 19:26:53 +0200
+Subject: [PATCH 022/260] drm/msm: dpu1: Switch to
+ drm_atomic_helper_connector_create_state
+
+The msm: dpu1 connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Link: https://lore.kernel.org/r/20261014-drm-no-more-connector-reset-v1-30-586c9c026823@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit c8246bf1213a4711d56a54b5409e847e938adf0b)
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c
+index e7b09013ae4c..83ff7122a187 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_writeback.c
+@@ -82,7 +82,7 @@ static int dpu_wb_conn_atomic_check(struct drm_connector *connector,
+ }
+ 
+ static const struct drm_connector_funcs dpu_wb_conn_funcs = {
+-	.reset = drm_atomic_helper_connector_reset,
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,

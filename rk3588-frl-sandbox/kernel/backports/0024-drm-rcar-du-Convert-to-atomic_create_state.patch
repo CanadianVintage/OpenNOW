@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Wed, 14 Oct 2026 19:27:34 +0200
+Subject: [PATCH 024/260] drm/rcar-du: Convert to atomic_create_state
+
+The rcar-du writeback connector reset implementation creates a custom
+state subclass, but only initializes a pristine state without resetting
+any hardware. This is equivalent to what atomic_create_state expects.
+Convert to it.
+
+Reviewed-by: Laurent Pinchart <laurent.pinchart+renesas@ideasonboard.com>
+Link: https://lore.kernel.org/r/20261014-drm-no-more-connector-reset-v1-71-586c9c026823@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 36c18111f4c8f380dd988a74fab0f044e85ce034)
+---
+ .../gpu/drm/renesas/rcar-du/rcar_du_writeback.c  | 16 +++++++---------
+ 1 file changed, 7 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/renesas/rcar-du/rcar_du_writeback.c b/drivers/gpu/drm/renesas/rcar-du/rcar_du_writeback.c
+index e5e6e6a156aa..0a3108965591 100644
+--- a/drivers/gpu/drm/renesas/rcar-du/rcar_du_writeback.c
++++ b/drivers/gpu/drm/renesas/rcar-du/rcar_du_writeback.c
+@@ -115,24 +115,22 @@ static void rcar_du_wb_conn_destroy_state(struct drm_connector *connector,
+ 	kfree(to_rcar_wb_conn_state(state));
+ }
+ 
+-static void rcar_du_wb_conn_reset(struct drm_connector *connector)
++static struct drm_connector_state *
++rcar_du_wb_conn_create_state(struct drm_connector *connector)
+ {
+ 	struct rcar_du_wb_conn_state *state;
+ 
+-	if (connector->state) {
+-		rcar_du_wb_conn_destroy_state(connector, connector->state);
+-		connector->state = NULL;
+-	}
+-
+ 	state = kzalloc_obj(*state);
+ 	if (state == NULL)
+-		return;
++		return ERR_PTR(-ENOMEM);
++
++	__drm_atomic_helper_connector_state_init(&state->state, connector);
+ 
+-	__drm_atomic_helper_connector_reset(connector, &state->state);
++	return &state->state;
+ }
+ 
+ static const struct drm_connector_funcs rcar_du_wb_conn_funcs = {
+-	.reset = rcar_du_wb_conn_reset,
++	.atomic_create_state = rcar_du_wb_conn_create_state,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = drm_connector_cleanup,
+ 	.atomic_duplicate_state = rcar_du_wb_conn_duplicate_state,

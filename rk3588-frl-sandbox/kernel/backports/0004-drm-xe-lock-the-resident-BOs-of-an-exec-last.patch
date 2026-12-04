@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Matthew Brost <matthew.brost@intel.com>
+Date: Thu, 1 Oct 2026 15:06:26 -0700
+Subject: [PATCH 004/260] drm/xe: lock the resident BOs of an exec last
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+xe_exec_ioctl() locks the dma-resv of every BO mapped in the VM in one
+drm_exec transaction, then validates, rebinds and submits. Any migration
+or fault-in a client needs therefore happens while it holds the dma-resv
+of every object it has mapped, including the ones shared with other
+processes. A client faulting in a large buffer of its own stalls whoever
+else has those shared objects mapped, so the compositor it is presenting
+to can miss a deadline over a set of BOs it has nothing to do with.
+
+Most of those objects are not ones the exec has to validate. Make the
+exec transaction two pass, so that it locks the evicted BOs first,
+validates them, and only then locks the resident ones. It ends up
+holding exactly the locks it holds today, it just takes the ones it does
+not have to validate last, once the expensive work is already done.
+
+Only the external BOs are actually split between the passes. The VM's
+dma-resv is held from the start, as before, so the evicted private BOs
+are validated in the early pass too, without anything extra being
+locked for them.
+
+Nothing is unlocked in between the passes, so this needs no recheck and
+no fallback. The late pass can still find something to validate, since a
+BO it had not locked yet may have been evicted meanwhile; that is handled
+the way it is today, with every lock held.
+
+Two details are worth pointing out. xe_vm_rebind() rebinds the whole
+rebind list in one go and attaches a fence to the dma-resv of every BO
+on it, so it needs all of them locked; the early pass deliberately does
+not hold the resident ones, so it leaves the rebind to the late pass
+entirely. That is also the better order, since rebinding allocates page
+tables and can therefore evict the very BOs the early pass is trying to
+leave alone. And the sched job's fence slot is reserved in the late pass
+only, that being the one which holds every lock the transaction is going
+to hold, so it is still reserved exactly once per object.
+
+A concern with splitting the passes is that validating in the early pass
+could evict the very BOs the late pass is about to lock, moving the work
+back under the full set of locks. Xe is immune to this by construction:
+__xe_bo_validate() brackets its ttm_bo_validate() call with
+xe_vm_set_validating(), and xe_bo_eviction_valuable() walks the
+drm_gpuvm_bos of any eviction candidate and refuses the ones bound to a VM
+the current task is validating. The early pass therefore cannot evict a BO
+mapped in the VM it is validating, whether or not the late pass was going
+to lock it. That guard predates this patch; self-eviction is pointless
+work in a single pass too.
+
+While at it, xe_gpuvm_validate() is changed to clear the evicted state
+with drm_gpuvm_bo_evict() rather than by assigning drm_gpuvm_bo::evicted
+behind GPUVM's back, so that the bookkeeping GPUVM now does there is not
+bypassed.
+
+Cc: Abhinav Kumar <abhinav.kumar@linux.dev>
+Cc: Alice Ryhl <aliceryhl@google.com>
+Cc: Anna Maniscalco <anna.maniscalco2000@gmail.com>
+Cc: Antonino Maniscalco <antomani103@gmail.com>
+Cc: Boris Brezillon <boris.brezillon@collabora.com>
+Cc: Danilo Krummrich <dakr@kernel.org>
+Cc: David Airlie <airlied@gmail.com>
+Cc: Dmitry Baryshkov <lumag@kernel.org>
+Cc: Jessica Zhang <jesszhan0024@gmail.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Liviu Dudau <liviu.dudau@arm.com>
+Cc: Lyude Paul <lyude@redhat.com>
+Cc: Maarten Lankhorst <maarten.lankhorst@linux.intel.com>
+Cc: Marijn Suijten <marijn.suijten@somainline.org>
+Cc: Maxime Ripard <mripard@kernel.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Rob Clark <robin.clark@oss.qualcomm.com>
+Cc: Rodrigo Vivi <rodrigo.vivi@intel.com>
+Cc: Sean Paul <sean@poorly.run>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Cc: Simona Vetter <simona@ffwll.ch>
+Cc: Steven Price <steven.price@arm.com>
+Cc: Thomas Hellström <thomas.hellstrom@linux.intel.com>
+Cc: Thomas Zimmermann <tzimmermann@suse.de>
+Signed-off-by: Matthew Brost <matthew.brost@intel.com>
+Reviewed-by: Francois Dugast <francois.dugast@intel.com>
+Link: https://patch.msgid.link/20261001220632.3190896-3-matthew.brost@intel.com
+Signed-off-by: Danilo Krummrich <dakr@kernel.org>
+(cherry picked from commit d420ec95e4b8da12991b5dc467c21bc583f217e8)
+---
+ drivers/gpu/drm/xe/xe_exec.c | 23 ++++++++++++++++---
+ drivers/gpu/drm/xe/xe_vm.c   | 43 ++++++++++++++++++++++++++++++------
+ drivers/gpu/drm/xe/xe_vm.h   |  3 ++-
+ 3 files changed, 58 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/gpu/drm/xe/xe_exec.c b/drivers/gpu/drm/xe/xe_exec.c
+index 7dc9a0a1f569..1949fb103fad 100644
+--- a/drivers/gpu/drm/xe/xe_exec.c
++++ b/drivers/gpu/drm/xe/xe_exec.c
+@@ -79,8 +79,10 @@
+  *	<----------------------------------------------------------------------|
+  *	Lock global VM lock in read mode                                       |
+  *	Pin userptrs (also finds userptr invalidated since last exec)          |
+- *	Lock exec (VM dma-resv lock, external BOs dma-resv locks)              |
++ *	Lock exec early pass (VM and evicted external BOs dma-resv locks)      |
+  *	Validate BOs that have been evicted                                    |
++ *	Lock exec late pass (the external BOs left out above)                  |
++ *	Validate any BO evicted since the early pass looked at it              |
+  *	Create job                                                             |
+  *	Rebind invalidated userptrs + evicted BOs (non-compute-mode)           |
+  *	Add rebind fence dependency to job                                     |
+@@ -95,15 +97,22 @@
+ /*
+  * Add validation and rebinding to the drm_exec locking loop, since both can
+  * trigger eviction which may require sleeping dma_resv locks.
++ *
++ * Called once per pass, see xe_exec_ioctl(). The fence slot is intended for
++ * the exec sched job and is only reserved in the pass which holds every lock
++ * the transaction is going to hold, so that it is reserved exactly once.
+  */
+ static int xe_exec_fn(struct drm_gpuvm_exec *vm_exec)
+ {
+ 	struct xe_vm *vm = container_of(vm_exec->vm, struct xe_vm, gpuvm);
++	unsigned int num_fences;
+ 	int ret;
+ 
+-	/* The fence slot added here is intended for the exec sched job. */
++	num_fences = vm_exec->pass == DRM_GPUVM_EXEC_PASS_EARLY ? 0 : 1;
++
+ 	xe_vm_set_validation_exec(vm, &vm_exec->exec);
+-	ret = xe_vm_validate_rebind(vm, &vm_exec->exec, 1);
++	ret = xe_vm_validate_rebind(vm, &vm_exec->exec, num_fences,
++				    vm_exec->pass);
+ 	xe_vm_set_validation_exec(vm, NULL);
+ 	return ret;
+ }
+@@ -268,6 +277,14 @@ int xe_exec_ioctl(struct drm_device *dev, void *data, struct drm_file *file)
+ 	if (!xe_vm_in_lr_mode(vm)) {
+ 		vm_exec.vm = &vm->gpuvm;
+ 		vm_exec.flags = DRM_EXEC_INTERRUPTIBLE_WAIT;
++		/*
++		 * Only the evicted BOs need validating, so lock those first,
++		 * validate them, and only then lock the resident ones. A
++		 * client faulting in a huge buffer of its own then no longer
++		 * holds, for the duration of that, the dma-resv of a BO it
++		 * shares with the compositor it presents to.
++		 */
++		vm_exec.two_pass = true;
+ 		err = xe_validation_exec_lock(&ctx, &vm_exec, &xe->val);
+ 		if (err)
+ 			goto err_unlock_list;
+diff --git a/drivers/gpu/drm/xe/xe_vm.c b/drivers/gpu/drm/xe/xe_vm.c
+index 6bc320f7caf4..a07a2bfe0f79 100644
+--- a/drivers/gpu/drm/xe/xe_vm.c
++++ b/drivers/gpu/drm/xe/xe_vm.c
+@@ -365,7 +365,7 @@ static int xe_gpuvm_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
+ 
+ 	/* Skip re-populating purged BOs, rebind maps scratch pages. */
+ 	if (xe_bo_is_purged(bo)) {
+-		vm_bo->evicted = false;
++		drm_gpuvm_bo_evict(vm_bo, false);
+ 		return 0;
+ 	}
+ 
+@@ -376,7 +376,7 @@ static int xe_gpuvm_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
+ 	if (ret)
+ 		return ret;
+ 
+-	vm_bo->evicted = false;
++	drm_gpuvm_bo_evict(vm_bo, false);
+ 	return 0;
+ }
+ 
+@@ -385,31 +385,59 @@ static int xe_gpuvm_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
+  * @vm: The vm for which we are rebinding.
+  * @exec: The struct drm_exec with the locked GEM objects.
+  * @num_fences: The number of fences to reserve for the operation, not
+- * including rebinds and validations.
++ * including rebinds and validations. Zero reserves none, which is what the
++ * %DRM_GPUVM_EXEC_PASS_EARLY pass wants.
++ * @pass: The &enum drm_gpuvm_exec_pass @exec was locked for.
+  *
+  * Validates all evicted gem objects and rebinds their vmas. Note that
+  * rebindings may cause evictions and hence the validation-rebind
+  * sequence is rerun until there are no more objects to validate.
+  *
++ * In the %DRM_GPUVM_EXEC_PASS_EARLY pass only the validation is done, and
++ * only for the objects whose dma-resv @exec holds. The rest, along with the
++ * rebind and the fence reservation, is left to the
++ * %DRM_GPUVM_EXEC_PASS_LATE pass of the same transaction, which locks
++ * everything.
++ *
+  * Return: 0 on success, negative error code on error. In particular,
+  * may return -EINTR or -ERESTARTSYS if interrupted, and -EDEADLK if
+  * the drm_exec transaction needs to be restarted.
+  */
+ int xe_vm_validate_rebind(struct xe_vm *vm, struct drm_exec *exec,
+-			  unsigned int num_fences)
++			  unsigned int num_fences,
++			  enum drm_gpuvm_exec_pass pass)
+ {
+ 	struct drm_gem_object *obj;
+ 	int ret;
+ 
+ 	do {
+-		ret = drm_gpuvm_validate(&vm->gpuvm, exec);
++		ret = drm_gpuvm_exec_pass_validate(&vm->gpuvm, exec, pass);
+ 		if (ret)
+ 			return ret;
+ 
++		/*
++		 * xe_vm_rebind() rebinds the whole rebind list in one go and
++		 * attaches a fence to the dma-resv of every BO on it, so it
++		 * needs all of them locked. The early pass deliberately does
++		 * not lock the resident ones, so leave the rebind to the late
++		 * pass, which holds everything.
++		 */
++		if (pass == DRM_GPUVM_EXEC_PASS_EARLY)
++			continue;
++
+ 		ret = xe_vm_rebind(vm, false);
+ 		if (ret)
+ 			return ret;
+-	} while (!list_empty(&vm->gpuvm.evict.list));
++	} while (drm_gpuvm_exec_pass_has_evicted(&vm->gpuvm, pass));
++
++	/*
++	 * The early pass reserves nothing. It attaches no fence itself, and
++	 * the objects it locks are still locked in the late pass, whose own
++	 * reservation below walks every object the transaction has
++	 * accumulated and so covers them too.
++	 */
++	if (!num_fences)
++		return 0;
+ 
+ 	drm_exec_for_each_locked_object(exec, obj) {
+ 		ret = dma_resv_reserve_fences(obj->resv, num_fences);
+@@ -481,7 +509,8 @@ static int xe_preempt_work_begin(struct drm_exec *exec, struct xe_vm *vm,
+ 	 * The fence reservation here is intended for the new preempt fences
+ 	 * we attach at the end of the rebind work.
+ 	 */
+-	return xe_vm_validate_rebind(vm, exec, vm->preempt.num_exec_queues);
++	return xe_vm_validate_rebind(vm, exec, vm->preempt.num_exec_queues,
++				     DRM_GPUVM_EXEC_PASS_ALL);
+ }
+ 
+ static bool vm_suspend_rebind_worker(struct xe_vm *vm)
+diff --git a/drivers/gpu/drm/xe/xe_vm.h b/drivers/gpu/drm/xe/xe_vm.h
+index 06138c3c4315..b1c5f940bcc5 100644
+--- a/drivers/gpu/drm/xe/xe_vm.h
++++ b/drivers/gpu/drm/xe/xe_vm.h
+@@ -282,7 +282,8 @@ static inline void xe_vm_reactivate_rebind(struct xe_vm *vm)
+ int xe_vm_lock_vma(struct drm_exec *exec, struct xe_vma *vma);
+ 
+ int xe_vm_validate_rebind(struct xe_vm *vm, struct drm_exec *exec,
+-			  unsigned int num_fences);
++			  unsigned int num_fences,
++			  enum drm_gpuvm_exec_pass pass);
+ 
+ void xe_vm_bump_lru(struct xe_vm *vm, struct drm_exec *exec);
+ 

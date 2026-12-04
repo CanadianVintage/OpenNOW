@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Ma=C3=ADra=20Canal?= <mcanal@igalia.com>
+Date: Wed, 21 Oct 2026 11:55:32 -0300
+Subject: [PATCH 060/260] drm/v3d: Add TFU constant colour support for V3D 7.x
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The V3D 7.x TFU can fill its output with a constant colour, read from the
+CCOL0-3 registers when ICFG.IFORMAT selects constant colour. This allows
+the userspace to offload buffer fills to the TFU.
+
+Add ccol[4] to the v71 part of drm_v3d_submit_tfu and write to the CCOL0-3
+registers when submitting a TFU job. To allow userspace to detect the
+support, add a new V3D parameter: DRM_V3D_PARAM_SUPPORTS_TFU_CCOL.
+
+Reviewed-by: Iago Toral Quiroga <itoral@igalia.com>
+Link: https://patch.msgid.link/20261021-v3d-tfu-ccol-v1-3-4c99240cca28@igalia.com
+Signed-off-by: Maíra Canal <mcanal@igalia.com>
+(cherry picked from commit 731ba09867520c047c7de53f92e384808e0b638e)
+---
+ drivers/gpu/drm/v3d/v3d_drv.c   |  3 +++
+ drivers/gpu/drm/v3d/v3d_regs.h  | 11 +++++++++++
+ drivers/gpu/drm/v3d/v3d_sched.c |  6 ++++++
+ include/uapi/drm/v3d_drm.h      |  5 +++++
+ 4 files changed, 25 insertions(+)
+
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+index 8d914dbc3315..b790be8a7fac 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -129,6 +129,9 @@ static int v3d_get_param_ioctl(struct drm_device *dev, void *data,
+ 		for (enum v3d_queue q = 0; q < V3D_MAX_QUEUES; q++)
+ 			args->value += atomic_read(&v3d_priv->stats[q]->reset_counter);
+ 		return 0;
++	case DRM_V3D_PARAM_SUPPORTS_TFU_CCOL:
++		args->value = (v3d->ver >= V3D_GEN_71);
++		return 0;
+ 	default:
+ 		drm_dbg(dev, "Unknown parameter %d\n", args->param);
+ 		return -EINVAL;
+diff --git a/drivers/gpu/drm/v3d/v3d_regs.h b/drivers/gpu/drm/v3d/v3d_regs.h
+index e09d6c6e188c..8cba47839bf0 100644
+--- a/drivers/gpu/drm/v3d/v3d_regs.h
++++ b/drivers/gpu/drm/v3d/v3d_regs.h
+@@ -120,6 +120,10 @@
+ #define V3D_TFU_ICFG(ver) ((ver >= 71) ? 0x00708 : 0x00408)
+ /* Interrupt when the conversion is complete. */
+ # define V3D_TFU_ICFG_IOC                              BIT(0)
++/* V3D 7.x IFORMAT field */
++# define V3D_V7_TFU_ICFG_IFORMAT_MASK                  V3D_MASK(25, 23)
++# define V3D_V7_TFU_ICFG_IFORMAT_SHIFT                 23
++# define V3D_V7_TFU_ICFG_IFORMAT_CONSTANT_COLOUR       2
+ /* V3D 7.x YVCS_RGBP field */
+ # define V3D_V7_TFU_ICFG_YVCS_RGBP_MASK                V3D_MASK(15, 13)
+ # define V3D_V7_TFU_ICFG_YVCS_RGBP_SHIFT               13
+@@ -152,6 +156,13 @@
+ /* TFU YUV Coefficient 0-3 */
+ #define V3D_TFU_COEFX(ver, x)                          (V3D_TFU_COEF0(ver) + 4 * (x))
+ 
++/* V3D 7.x IFC Constant Colour registers (V3D 7.1+ only) */
++#define V3D_TFU_CCOL0                                  0x00738
++#define V3D_TFU_CCOL1                                  0x0073c
++#define V3D_TFU_CCOL2                                  0x00740
++#define V3D_TFU_CCOL3                                  0x00744
++#define V3D_TFU_CCOLX(x)                               (V3D_TFU_CCOL0 + 4 * (x))
++
+ /* V3D 4.x only */
+ #define V3D_TFU_CRC                                    0x00434
+ 
+diff --git a/drivers/gpu/drm/v3d/v3d_sched.c b/drivers/gpu/drm/v3d/v3d_sched.c
+index a1b5b9584bf7..8051b2df42c3 100644
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -320,6 +320,12 @@ v3d_tfu_job_run(struct drm_sched_job *sched_job)
+ 	if (v3d->ver >= V3D_GEN_71) {
+ 		V3D_WRITE(V3D_V7_TFU_IOC, job->args.v71.ioc);
+ 
++		if (V3D_GET_FIELD(job->args.icfg, V3D_V7_TFU_ICFG_IFORMAT) ==
++		    V3D_V7_TFU_ICFG_IFORMAT_CONSTANT_COLOUR) {
++			for (int i = 0; i < 4; i++)
++				V3D_WRITE(V3D_TFU_CCOLX(i), job->args.v71.ccol[i]);
++		}
++
+ 		if (V3D_GET_FIELD(job->args.icfg, V3D_V7_TFU_ICFG_YVCS_RGBP) ==
+ 		    V3D_V7_TFU_ICFG_YVCS_RGBP_USER_INPUT) {
+ 			for (int i = 0; i < 4; i++)
+diff --git a/include/uapi/drm/v3d_drm.h b/include/uapi/drm/v3d_drm.h
+index d9b01f4c3a04..2750a6fbb6b8 100644
+--- a/include/uapi/drm/v3d_drm.h
++++ b/include/uapi/drm/v3d_drm.h
+@@ -296,6 +296,7 @@ enum drm_v3d_param {
+ 	DRM_V3D_PARAM_SUPPORTS_SUPER_PAGES,
+ 	DRM_V3D_PARAM_GLOBAL_RESET_COUNTER,
+ 	DRM_V3D_PARAM_CONTEXT_RESET_COUNTER,
++	DRM_V3D_PARAM_SUPPORTS_TFU_CCOL,
+ };
+ 
+ struct drm_v3d_get_param {
+@@ -342,6 +343,10 @@ struct drm_v3d_submit_tfu {
+ 
+ 	struct {
+ 		__u32 ioc;
++
++		/* Constant Colour Data */
++		__u32 ccol[4];
++
+ 		__u32 pad;
+ 	} v71;
+ };

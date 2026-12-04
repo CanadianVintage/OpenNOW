@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:14:04 +0100
+Subject: [PATCH 189/260] drm/nouveau: Convert to atomic_create_state
+
+The nouveau connector reset implementation creates a custom state
+subclass, but only initializes a pristine state and sets
+driver-specific defaults without resetting any hardware. This is
+equivalent to what atomic_create_state expects. Convert to it.
+
+This is significantly harder than the other drivers though, since
+pre-nv50 display doesn't support atomic modesetting. Instead, its
+connectors keep their property state embedded in struct
+nouveau_connector, and drm_connector.state is left NULL.
+
+Thus, only the atomic path needs to be converted, with the embedded
+state initialized at connector creation time for pre-nv50.  Those
+connectors are also given connector funcs without atomic_create_state:
+the DRM core would otherwise install the embedded state into
+drm_connector.state and eventually pass it to atomic_destroy_state,
+which frees it.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-34-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 988ebd2803e3811e020947895869cbf66852d5d7)
+---
+ drivers/gpu/drm/nouveau/dispnv50/disp.c     |  25 ++--
+ drivers/gpu/drm/nouveau/nouveau_connector.c | 127 +++++++++++++++-----
+ drivers/gpu/drm/nouveau/nouveau_connector.h |   3 +-
+ 3 files changed, 118 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index e91130f93db6..98a5188f6523 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -1248,9 +1248,9 @@ nv50_mstc_destroy(struct drm_connector *connector)
+ 
+ static const struct drm_connector_funcs
+ nv50_mstc = {
+-	.reset = nouveau_conn_reset,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = nv50_mstc_destroy,
++	.atomic_create_state = nouveau_conn_atomic_create_state,
+ 	.atomic_duplicate_state = nouveau_conn_atomic_duplicate_state,
+ 	.atomic_destroy_state = nouveau_conn_atomic_destroy_state,
+ 	.atomic_set_property = nouveau_conn_atomic_set_property,
+@@ -1262,6 +1262,7 @@ nv50_mstc_new(struct nv50_mstm *mstm, struct drm_dp_mst_port *port,
+ 	      const char *path, struct nv50_mstc **pmstc)
+ {
+ 	struct drm_device *dev = mstm->outp->base.base.dev;
++	struct drm_connector_state *conn_state;
+ 	struct drm_crtc *crtc;
+ 	struct nv50_mstc *mstc;
+ 	int ret;
+@@ -1273,15 +1274,18 @@ nv50_mstc_new(struct nv50_mstm *mstm, struct drm_dp_mst_port *port,
+ 
+ 	ret = drm_connector_dynamic_init(dev, &mstc->connector, &nv50_mstc,
+ 					 DRM_MODE_CONNECTOR_DisplayPort, NULL);
+-	if (ret) {
+-		kfree(*pmstc);
+-		*pmstc = NULL;
+-		return ret;
+-	}
++	if (ret)
++		goto err_free;
+ 
+ 	drm_connector_helper_add(&mstc->connector, &nv50_mstc_help);
+ 
+-	mstc->connector.funcs->reset(&mstc->connector);
++	conn_state = mstc->connector.funcs->atomic_create_state(&mstc->connector);
++	if (IS_ERR(conn_state)) {
++		ret = PTR_ERR(conn_state);
++		goto err_cleanup;
++	}
++	mstc->connector.state = conn_state;
++
+ 	nouveau_conn_attach_properties(&mstc->connector);
+ 
+ 	drm_for_each_crtc(crtc, dev) {
+@@ -1297,6 +1301,13 @@ nv50_mstc_new(struct nv50_mstm *mstm, struct drm_dp_mst_port *port,
+ 	drm_connector_set_path_property(&mstc->connector, path);
+ 	drm_dp_mst_get_port_malloc(port);
+ 	return 0;
++
++err_cleanup:
++	drm_connector_cleanup(&mstc->connector);
++err_free:
++	kfree(*pmstc);
++	*pmstc = NULL;
++	return ret;
+ }
+ 
+ static void
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index cc3caf8de64b..e472c23c2981 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -242,25 +242,10 @@ nouveau_conn_atomic_duplicate_state(struct drm_connector *connector)
+ 	return &asyc->state;
+ }
+ 
+-void
+-nouveau_conn_reset(struct drm_connector *connector)
++static void
++nouveau_conn_atom_init(struct drm_connector *connector,
++		       struct nouveau_conn_atom *asyc)
+ {
+-	struct nouveau_connector *nv_connector = nouveau_connector(connector);
+-	struct nouveau_conn_atom *asyc;
+-
+-	if (drm_drv_uses_atomic_modeset(connector->dev)) {
+-		if (WARN_ON(!(asyc = kzalloc_obj(*asyc))))
+-			return;
+-
+-		if (connector->state)
+-			nouveau_conn_atomic_destroy_state(connector,
+-							  connector->state);
+-
+-		__drm_atomic_helper_connector_reset(connector, &asyc->state);
+-	} else {
+-		asyc = &nv_connector->properties_state;
+-	}
+-
+ 	asyc->dither.mode = DITHERING_MODE_AUTO;
+ 	asyc->dither.depth = DITHERING_DEPTH_AUTO;
+ 	asyc->scaler.mode = DRM_MODE_SCALE_NONE;
+@@ -280,6 +265,21 @@ nouveau_conn_reset(struct drm_connector *connector)
+ 	}
+ }
+ 
++struct drm_connector_state *
++nouveau_conn_atomic_create_state(struct drm_connector *connector)
++{
++	struct nouveau_conn_atom *asyc;
++
++	asyc = kzalloc_obj(*asyc);
++	if (WARN_ON(!asyc))
++		return ERR_PTR(-ENOMEM);
++
++	__drm_atomic_helper_connector_state_init(&asyc->state, connector);
++	nouveau_conn_atom_init(connector, asyc);
++
++	return &asyc->state;
++}
++
+ void
+ nouveau_conn_attach_properties(struct drm_connector *connector)
+ {
+@@ -1230,12 +1230,12 @@ nouveau_connector_helper_funcs = {
+ static const struct drm_connector_funcs
+ nouveau_connector_funcs = {
+ 	.dpms = drm_helper_connector_dpms,
+-	.reset = nouveau_conn_reset,
+ 	.detect = nouveau_connector_detect,
+ 	.force = nouveau_connector_force,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.set_property = nouveau_connector_set_property,
+ 	.destroy = nouveau_connector_destroy,
++	.atomic_create_state = nouveau_conn_atomic_create_state,
+ 	.atomic_duplicate_state = nouveau_conn_atomic_duplicate_state,
+ 	.atomic_destroy_state = nouveau_conn_atomic_destroy_state,
+ 	.atomic_set_property = nouveau_conn_atomic_set_property,
+@@ -1247,7 +1247,48 @@ nouveau_connector_funcs = {
+ static const struct drm_connector_funcs
+ nouveau_connector_funcs_lvds = {
+ 	.dpms = drm_helper_connector_dpms,
+-	.reset = nouveau_conn_reset,
++	.detect = nouveau_connector_detect_lvds,
++	.force = nouveau_connector_force,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.set_property = nouveau_connector_set_property,
++	.destroy = nouveau_connector_destroy,
++	.atomic_create_state = nouveau_conn_atomic_create_state,
++	.atomic_duplicate_state = nouveau_conn_atomic_duplicate_state,
++	.atomic_destroy_state = nouveau_conn_atomic_destroy_state,
++	.atomic_set_property = nouveau_conn_atomic_set_property,
++	.atomic_get_property = nouveau_conn_atomic_get_property,
++	.late_register = nouveau_connector_late_register,
++	.early_unregister = nouveau_connector_early_unregister,
++};
++
++/*
++ * Pre-nv50 doesn't support atomic modesetting: the connector property state
++ * lives in the embedded struct nouveau_connector.properties_state and
++ * drm_connector.state is left alone, as expected from a legacy driver.
++ *
++ * Those connectors must not expose atomic_create_state: the DRM core would
++ * then install the embedded state into drm_connector.state and eventually
++ * pass it to atomic_destroy_state, which frees it.
++ */
++static const struct drm_connector_funcs
++nouveau_connector_funcs_legacy = {
++	.dpms = drm_helper_connector_dpms,
++	.detect = nouveau_connector_detect,
++	.force = nouveau_connector_force,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.set_property = nouveau_connector_set_property,
++	.destroy = nouveau_connector_destroy,
++	.atomic_duplicate_state = nouveau_conn_atomic_duplicate_state,
++	.atomic_destroy_state = nouveau_conn_atomic_destroy_state,
++	.atomic_set_property = nouveau_conn_atomic_set_property,
++	.atomic_get_property = nouveau_conn_atomic_get_property,
++	.late_register = nouveau_connector_late_register,
++	.early_unregister = nouveau_connector_early_unregister,
++};
++
++static const struct drm_connector_funcs
++nouveau_connector_funcs_lvds_legacy = {
++	.dpms = drm_helper_connector_dpms,
+ 	.detect = nouveau_connector_detect_lvds,
+ 	.force = nouveau_connector_force,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+@@ -1361,7 +1402,9 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 	struct nouveau_drm *drm = nouveau_drm(dev);
+ 	struct nouveau_display *disp = nouveau_display(dev);
+ 	struct nouveau_connector *nv_connector = NULL;
++	struct drm_connector_state *conn_state;
+ 	struct drm_connector *connector;
++	const struct drm_connector_funcs *funcs;
+ 	struct drm_connector_list_iter conn_iter;
+ 	int type, ret = 0;
+ 	bool dummy;
+@@ -1458,10 +1501,19 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 	}
+ 
+ 	type = drm_conntype_from_dcb(nv_connector->type);
+-	if (type == DRM_MODE_CONNECTOR_LVDS)
+-		drm_connector_init(dev, connector, &nouveau_connector_funcs_lvds, type);
+-	else
+-		drm_connector_init(dev, connector, &nouveau_connector_funcs, type);
++	if (type == DRM_MODE_CONNECTOR_LVDS) {
++		if (drm_drv_uses_atomic_modeset(dev))
++			funcs = &nouveau_connector_funcs_lvds;
++		else
++			funcs = &nouveau_connector_funcs_lvds_legacy;
++	} else {
++		if (drm_drv_uses_atomic_modeset(dev))
++			funcs = &nouveau_connector_funcs;
++		else
++			funcs = &nouveau_connector_funcs_legacy;
++	}
++
++	drm_connector_init(dev, connector, funcs, type);
+ 
+ 	switch (type) {
+ 	case DRM_MODE_CONNECTOR_LVDS:
+@@ -1513,15 +1565,28 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 			ret = nvif_conn_event_ctor(&nv_connector->conn, "kmsDpIrq",
+ 						   nouveau_connector_irq, NVIF_CONN_EVENT_V0_IRQ,
+ 						   &nv_connector->irq);
+-			if (ret) {
+-				nvif_event_dtor(&nv_connector->hpd);
+-				nvif_conn_dtor(&nv_connector->conn);
++			if (ret)
+ 				goto drm_conn_err;
+-			}
+ 		}
+ 	}
+ 
+-	connector->funcs->reset(connector);
++	if (drm_drv_uses_atomic_modeset(dev)) {
++		conn_state = connector->funcs->atomic_create_state(connector);
++		if (IS_ERR(conn_state)) {
++			ret = PTR_ERR(conn_state);
++			goto drm_conn_err;
++		}
++		connector->state = conn_state;
++	} else {
++		/* Pre-nv50 keeps its property state embedded in struct
++		 * nouveau_connector: drm_connector.state must remain NULL,
++		 * the DRM core expects legacy drivers to use
++		 * drm_connector.encoder.
++		 */
++		nouveau_conn_atom_init(connector,
++				       &nv_connector->properties_state);
++	}
++
+ 	nouveau_conn_attach_properties(connector);
+ 
+ 	/* Default scaling mode */
+@@ -1566,6 +1631,10 @@ nouveau_connector_create(struct drm_device *dev, int index)
+ 	return connector;
+ 
+ drm_conn_err:
++	nvif_event_dtor(&nv_connector->irq);
++	nvif_event_dtor(&nv_connector->hpd);
++	cancel_work_sync(&nv_connector->irq_work);
++	nvif_conn_dtor(&nv_connector->conn);
+ 	drm_connector_cleanup(connector);
+ 	kfree(nv_connector);
+ 	return ERR_PTR(ret);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.h b/drivers/gpu/drm/nouveau/nouveau_connector.h
+index eb292d2ba4bc..02f843648eb8 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.h
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.h
+@@ -216,7 +216,8 @@ extern int nouveau_duallink;
+ extern int nouveau_hdmimhz;
+ 
+ void nouveau_conn_attach_properties(struct drm_connector *);
+-void nouveau_conn_reset(struct drm_connector *);
++struct drm_connector_state *
++nouveau_conn_atomic_create_state(struct drm_connector *);
+ struct drm_connector_state *
+ nouveau_conn_atomic_duplicate_state(struct drm_connector *);
+ void nouveau_conn_atomic_destroy_state(struct drm_connector *,

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexey Minnekhanov <alexeymin@minlexx.ru>
+Date: Sun, 11 Oct 2026 14:54:03 +0300
+Subject: [PATCH 116/260] dt-bindings: vendor-prefixes: Add Shen Chao
+ Optoelectronics
+
+Shen Chao Optoelectronics Co., Ltd. is a manufacturer of LCD
+displays based in Shenzhen. According to description in [1],
+the company specializes in the design, R&D, testing, and
+manufacturing of TFT-LCD liquid crystal display panels. Its
+products are widely used in the 3C electronic display field,
+covering a full range of display products including LCD monitors,
+laptops, and mobile phones.
+
+[1] https://www.qcc.com/firm/5b0330df7040fba496dbb0bd5723f6be.html
+
+Acked-by: Rob Herring (Arm) <robh@kernel.org>
+Signed-off-by: Alexey Minnekhanov <alexeymin@minlexx.ru>
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+Link: https://patch.msgid.link/20261011-nt36672a-panels-v3-2-9ea238627f8a@minlexx.ru
+(cherry picked from commit b55dbe9011975146527b8d371f5cd9a36f03a446)
+---
+ Documentation/devicetree/bindings/vendor-prefixes.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index b387ae74a2fd..1dd4edafa569 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -1529,6 +1529,8 @@ patternProperties:
+     description: SGX Sensortech
+   "^sharp,.*":
+     description: Sharp Corporation
++  "^shenchao,.*":
++    description: Shen Chao Optoelectronics (Shenzhen) Co., Ltd.
+   "^shift,.*":
+     description: SHIFT GmbH
+   "^shimafuji,.*":

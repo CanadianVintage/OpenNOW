@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Philipp Stanner <phasta@kernel.org>
+Date: Wed, 28 Oct 2026 11:31:29 +0100
+Subject: [PATCH 074/260] drm/etnaviv: etnaviv_fence: Put base class first
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+struct etnaviv_fence contains a struct dma_fence, which is its base
+class. The base class should always be the first member of a class.
+
+This allows for removing a deprecated callback in a subsequent patch.
+
+Make struct dma_fence base the first member of struct etnaviv_fence.
+
+Reviewed-by: Lucas Stach <l.stach@pengutronix.de>
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Philipp Stanner <phasta@kernel.org>
+Link: https://patch.msgid.link/20261028103129.1036380-2-phasta@kernel.org
+(cherry picked from commit 044dff89b1bdc176a23e5b45324b3dc09e7eadc0)
+---
+ drivers/gpu/drm/etnaviv/etnaviv_gpu.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+index 6a4aab75ebba..8c2e58dd7247 100644
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -1148,8 +1148,8 @@ int etnaviv_gpu_debugfs(struct etnaviv_gpu *gpu, struct seq_file *m)
+ 
+ /* fence object management */
+ struct etnaviv_fence {
+-	struct etnaviv_gpu *gpu;
+ 	struct dma_fence base;
++	struct etnaviv_gpu *gpu;
+ };
+ 
+ static inline struct etnaviv_fence *to_etnaviv_fence(struct dma_fence *fence)

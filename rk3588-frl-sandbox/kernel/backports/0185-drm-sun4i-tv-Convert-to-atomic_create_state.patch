@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:59 +0100
+Subject: [PATCH 185/260] drm/sun4i: tv: Convert to atomic_create_state
+
+The sun4i TV connector reset implementation creates a pristine state
+and initializes the analog TV properties. It does not perform any
+hardware reset.
+
+Since this is equivalent to what atomic_create_state expects, convert
+the reset function to an atomic_create_state hook that returns the
+initialized state.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-29-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 499758182080001e1fc5cadf870672b783846fa1)
+---
+ drivers/gpu/drm/sun4i/sun4i_tv.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tv.c b/drivers/gpu/drm/sun4i/sun4i_tv.c
+index 3f67b1ed6489..48df52c28d8c 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tv.c
+@@ -405,16 +405,24 @@ static const struct drm_connector_helper_funcs sun4i_tv_comp_connector_helper_fu
+ 	.get_modes	= drm_connector_helper_tv_get_modes,
+ };
+ 
+-static void sun4i_tv_connector_reset(struct drm_connector *connector)
++static struct drm_connector_state *
++sun4i_tv_connector_create_state(struct drm_connector *connector)
+ {
+-	drm_atomic_helper_connector_reset(connector);
+-	drm_atomic_helper_connector_tv_state_init(connector->state, connector);
++	struct drm_connector_state *connector_state;
++
++	connector_state = drm_atomic_helper_connector_create_state(connector);
++	if (IS_ERR(connector_state))
++		return connector_state;
++
++	drm_atomic_helper_connector_tv_state_init(connector_state, connector);
++
++	return connector_state;
+ }
+ 
+ static const struct drm_connector_funcs sun4i_tv_comp_connector_funcs = {
+ 	.fill_modes		= drm_helper_probe_single_connector_modes,
+ 	.destroy		= drm_connector_cleanup,
+-	.reset			= sun4i_tv_connector_reset,
++	.atomic_create_state	= sun4i_tv_connector_create_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ };

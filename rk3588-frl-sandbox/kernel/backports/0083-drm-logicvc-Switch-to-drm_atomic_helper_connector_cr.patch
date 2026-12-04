@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Thu, 22 Oct 2026 14:31:19 +0200
+Subject: [PATCH 083/260] drm/logicvc: Switch to
+ drm_atomic_helper_connector_create_state
+
+The logicvc connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Paul Kocialkowski <paulk@sys-base.io>
+Link: https://lore.kernel.org/r/20261022-drm-no-more-connector-reset-v2-20-0b7e4e85b1e8@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit ec2e19c6518ca8959ca009491e62913ea53be450)
+---
+ drivers/gpu/drm/logicvc/logicvc_interface.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/logicvc/logicvc_interface.c b/drivers/gpu/drm/logicvc/logicvc_interface.c
+index 67972bc70682..e3cd09155721 100644
+--- a/drivers/gpu/drm/logicvc/logicvc_interface.c
++++ b/drivers/gpu/drm/logicvc/logicvc_interface.c
+@@ -87,9 +87,9 @@ static const struct drm_connector_helper_funcs logicvc_connector_helper_funcs =
+ };
+ 
+ static const struct drm_connector_funcs logicvc_connector_funcs = {
+-	.reset			= drm_atomic_helper_connector_reset,
+ 	.fill_modes		= drm_helper_probe_single_connector_modes,
+ 	.destroy		= drm_connector_cleanup,
++	.atomic_create_state	= drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ };

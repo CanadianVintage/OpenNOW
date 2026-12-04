@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:44 +0100
+Subject: [PATCH 170/260] drm/mipi-dbi: Switch to
+ drm_atomic_helper_connector_create_state
+
+The mipi-dbi connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-14-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit dded446a1ad4108f76565ea71f23e28d7bf8ebc0)
+---
+ include/drm/drm_mipi_dbi.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/include/drm/drm_mipi_dbi.h b/include/drm/drm_mipi_dbi.h
+index d93e25fdc2e1..bb3296419910 100644
+--- a/include/drm/drm_mipi_dbi.h
++++ b/include/drm/drm_mipi_dbi.h
+@@ -257,8 +257,8 @@ void drm_mipi_dbi_crtc_helper_atomic_disable(struct drm_crtc *crtc,
+  */
+ 
+ #define DRM_MIPI_DBI_CONNECTOR_FUNCS \
+-	.reset = drm_atomic_helper_connector_reset, \
+ 	.fill_modes = drm_helper_probe_single_connector_modes, \
++	.atomic_create_state = drm_atomic_helper_connector_create_state, \
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state, \
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state
+ 

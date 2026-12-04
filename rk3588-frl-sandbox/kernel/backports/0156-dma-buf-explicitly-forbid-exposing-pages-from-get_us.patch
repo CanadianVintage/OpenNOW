@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Christian=20K=C3=B6nig?= <christian.koenig@amd.com>
+Date: Mon, 29 Jun 2026 15:26:25 +0200
+Subject: [PATCH 156/260] dma-buf: explicitly forbid exposing pages from
+ get_user_pages()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+We recently had another incident where two drivers put pages they got from
+get_user_pages() into a DMA-buf and cause quite a number of problems.
+
+Explicitly document that this is not something exporters can do.
+
+Signed-off-by: Christian König <christian.koenig@amd.com>
+Reviewed-by: Max Zhen <max.zhen@amd.com>
+Reviewed-by: Lizhi Hou <lizhi.hou@amd.com>
+Link: https://lore.kernel.org/r/20260630080112.1117341-1-christian.koenig@amd.com
+(cherry picked from commit 8258a37702b9b9cf27f5c0ea07625e3e6bd74f5a)
+---
+ drivers/dma-buf/dma-buf.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/dma-buf/dma-buf.c b/drivers/dma-buf/dma-buf.c
+index 0dac2c4fb968..787e4016e4ae 100644
+--- a/drivers/dma-buf/dma-buf.c
++++ b/drivers/dma-buf/dma-buf.c
+@@ -685,6 +685,14 @@ static struct file *dma_buf_getfile(size_t size, int flags)
+  *
+  * For the detailed semantics exporters are expected to implement see
+  * &dma_buf_ops.
++ *
++ * It is explicitly forbidden for exporters to expose buffers they don't "own"
++ * as DMA-buf. This includes pages acquired by get_user_pages() or other import
++ * mechanism. Not following this rule can create numerous security problems.
++ *
++ * It is also strongly discouraged to expose the same backing store through
++ * multiple DMA-bufs at the same time. This eventually creates aliasing and
++ * cache coherency problems which are extremely hard to debug and fix.
+  */
+ 
+ /**

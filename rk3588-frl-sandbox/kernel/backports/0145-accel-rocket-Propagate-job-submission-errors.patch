@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Haoming Gao <Naixumogu@whut.edu.cn>
+Date: Fri, 28 Aug 2026 14:41:52 +0800
+Subject: [PATCH 145/260] accel/rocket: Propagate job submission errors
+
+rocket_ioctl_submit() discards each job's return value and reports success
+even when every job fails.
+
+Return the first error and stop submitting the remaining jobs. Jobs queued
+before an error remain queued, giving the ioctl ordered partial-submit
+semantics.
+
+Fixes: 0810d5ad88a1 ("accel/rocket: Add job submission IOCTL")
+Tested-by: Sidong Yang <sidong.yang@furiosa.ai>
+Reviewed-by: Sidong Yang <sidong.yang@furiosa.ai>
+Signed-off-by: Haoming Gao <Naixumogu@whut.edu.cn>
+Signed-off-by: Heiko Stuebner <heiko@sntech.de>
+Link: https://patch.msgid.link/20260828064152.37822-4-Naixumogu@whut.edu.cn
+(cherry picked from commit 3185975d75f8e72f2db52e3e2ce73e26eb674f9c)
+---
+ drivers/accel/rocket/rocket_job.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index 198d2657470f..9c27c5541492 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -713,8 +713,11 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
+ 	}
+ 
+ 
+-	for (i = 0; i < args->job_count; i++)
+-		rocket_ioctl_submit_job(dev, file, &jobs[i]);
++	for (i = 0; i < args->job_count; i++) {
++		ret = rocket_ioctl_submit_job(dev, file, &jobs[i]);
++		if (ret)
++			goto exit;
++	}
+ 
+ exit:
+ 	kvfree(jobs);

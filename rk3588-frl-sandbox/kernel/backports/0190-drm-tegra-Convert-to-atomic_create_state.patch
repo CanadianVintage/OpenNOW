@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:14:05 +0100
+Subject: [PATCH 190/260] drm/tegra: Convert to atomic_create_state
+
+The tegra DSI and SOR connector reset implementations create custom
+state subclasses, but only initialize a pristine state without resetting
+any hardware. This is equivalent to what atomic_create_state expects.
+Convert to it.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-35-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit c5c0e4821938cbbcde5b2d079ad016f0cc97db37)
+---
+ drivers/gpu/drm/tegra/dsi.c | 17 ++++++++---------
+ drivers/gpu/drm/tegra/sor.c | 13 +++++--------
+ 2 files changed, 13 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/tegra/dsi.c b/drivers/gpu/drm/tegra/dsi.c
+index b694c4abc564..b5806a53e75a 100644
+--- a/drivers/gpu/drm/tegra/dsi.c
++++ b/drivers/gpu/drm/tegra/dsi.c
+@@ -785,19 +785,18 @@ static void tegra_dsi_soft_reset(struct tegra_dsi *dsi)
+ 		tegra_dsi_soft_reset(dsi->slave);
+ }
+ 
+-static void tegra_dsi_connector_reset(struct drm_connector *connector)
++static struct drm_connector_state *
++tegra_dsi_connector_create_state(struct drm_connector *connector)
+ {
+-	struct tegra_dsi_state *state = kzalloc_obj(*state);
++	struct tegra_dsi_state *state;
+ 
++	state = kzalloc_obj(*state);
+ 	if (!state)
+-		return;
++		return ERR_PTR(-ENOMEM);
+ 
+-	if (connector->state) {
+-		__drm_atomic_helper_connector_destroy_state(connector->state);
+-		kfree(connector->state);
+-	}
++	__drm_atomic_helper_connector_state_init(&state->base, connector);
+ 
+-	__drm_atomic_helper_connector_reset(connector, &state->base);
++	return &state->base;
+ }
+ 
+ static struct drm_connector_state *
+@@ -817,10 +816,10 @@ tegra_dsi_connector_duplicate_state(struct drm_connector *connector)
+ }
+ 
+ static const struct drm_connector_funcs tegra_dsi_connector_funcs = {
+-	.reset = tegra_dsi_connector_reset,
+ 	.detect = tegra_output_connector_detect,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = tegra_output_connector_destroy,
++	.atomic_create_state = tegra_dsi_connector_create_state,
+ 	.atomic_duplicate_state = tegra_dsi_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 	.late_register = tegra_dsi_late_register,
+diff --git a/drivers/gpu/drm/tegra/sor.c b/drivers/gpu/drm/tegra/sor.c
+index c7267921f04d..061c5dbb738b 100644
+--- a/drivers/gpu/drm/tegra/sor.c
++++ b/drivers/gpu/drm/tegra/sor.c
+@@ -1720,20 +1720,17 @@ static void tegra_sor_early_unregister(struct drm_connector *connector)
+ 	sor->debugfs_files = NULL;
+ }
+ 
+-static void tegra_sor_connector_reset(struct drm_connector *connector)
++static struct drm_connector_state *tegra_sor_connector_create_state(struct drm_connector *connector)
+ {
+ 	struct tegra_sor_state *state;
+ 
+ 	state = kzalloc_obj(*state);
+ 	if (!state)
+-		return;
++		return ERR_PTR(-ENOMEM);
+ 
+-	if (connector->state) {
+-		__drm_atomic_helper_connector_destroy_state(connector->state);
+-		kfree(connector->state);
+-	}
++	__drm_atomic_helper_connector_state_init(&state->base, connector);
+ 
+-	__drm_atomic_helper_connector_reset(connector, &state->base);
++	return &state->base;
+ }
+ 
+ static enum drm_connector_status
+@@ -1764,10 +1761,10 @@ tegra_sor_connector_duplicate_state(struct drm_connector *connector)
+ }
+ 
+ static const struct drm_connector_funcs tegra_sor_connector_funcs = {
+-	.reset = tegra_sor_connector_reset,
+ 	.detect = tegra_sor_connector_detect,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = tegra_output_connector_destroy,
++	.atomic_create_state = tegra_sor_connector_create_state,
+ 	.atomic_duplicate_state = tegra_sor_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 	.late_register = tegra_sor_late_register,

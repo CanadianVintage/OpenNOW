@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Karol Wachowski <karol.wachowski@linux.intel.com>
+Date: Wed, 4 Nov 2026 19:25:15 +0100
+Subject: [PATCH 155/260] accel/ivpu: Limit SSIDs to 128 on all generations
+
+Some generations support only 128 SSIDs, while the KMD configured 256
+CD table entries and allowed user contexts up to SSID 130. Align the
+limit across all generations.
+
+Limit the CD table to 128 entries and the user SSID range to 2-127, so
+root can create 126 contexts and non-root users 64. Also fix the off by
+one SSID bounds checks against the CD table size.
+
+Before this patch the driver allowed 128 user contexts. Now the limit
+is 128 SSIDs in total, which leaves 126 user contexts, so the only cost
+is 2 contexts for root. Non-root users keep 64. In return the SSID
+range, the CD table size and the bounds checks all match, testing gets
+simpler because exact limits can be checked instead of loose minimums,
+and the userspace interface is consistent with the same limits on all
+generations.
+
+Reviewed-by: Jeff Hugo <jeff.hugo@oss.qualcomm.com>
+Signed-off-by: Karol Wachowski <karol.wachowski@linux.intel.com>
+Link: https://patch.msgid.link/20261104182515.3198239-1-karol.wachowski@linux.intel.com
+(cherry picked from commit 79b0bede59cb8dad16015f234860215961392e40)
+---
+ drivers/accel/ivpu/ivpu_drv.c | 2 +-
+ drivers/accel/ivpu/ivpu_drv.h | 3 ++-
+ drivers/accel/ivpu/ivpu_mmu.c | 6 +++---
+ 3 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/accel/ivpu/ivpu_drv.c b/drivers/accel/ivpu/ivpu_drv.c
+index 475c4255c10b..28cb18dcfa9b 100644
+--- a/drivers/accel/ivpu/ivpu_drv.c
++++ b/drivers/accel/ivpu/ivpu_drv.c
+@@ -127,7 +127,7 @@ static struct ivpu_user_limits *ivpu_user_limits_alloc(struct ivpu_device *vdev,
+ 		limits->max_ctx_count = ivpu_get_context_count(vdev);
+ 		limits->max_db_count = ivpu_get_doorbell_count(vdev);
+ 	} else {
+-		limits->max_ctx_count = ivpu_get_context_count(vdev) / 2;
++		limits->max_ctx_count = IVPU_NON_ROOT_USER_MAX_CONTEXTS;
+ 		limits->max_db_count = ivpu_get_doorbell_count(vdev) / 2;
+ 	}
+ 
+diff --git a/drivers/accel/ivpu/ivpu_drv.h b/drivers/accel/ivpu/ivpu_drv.h
+index b0fe740f6978..fe8b66e779a7 100644
+--- a/drivers/accel/ivpu/ivpu_drv.h
++++ b/drivers/accel/ivpu/ivpu_drv.h
+@@ -38,7 +38,8 @@
+ /* SSID 1 is used by the VPU to represent reserved context */
+ #define IVPU_RESERVED_CONTEXT_MMU_SSID 1
+ #define IVPU_USER_CONTEXT_MIN_SSID     2
+-#define IVPU_USER_CONTEXT_MAX_SSID     (IVPU_USER_CONTEXT_MIN_SSID + 128)
++#define IVPU_USER_CONTEXT_MAX_SSID     127
++#define IVPU_NON_ROOT_USER_MAX_CONTEXTS 64
+ 
+ #define IVPU_MIN_DB 1
+ #define IVPU_MAX_DB 255
+diff --git a/drivers/accel/ivpu/ivpu_mmu.c b/drivers/accel/ivpu/ivpu_mmu.c
+index c846499d96ce..1df690b0fd78 100644
+--- a/drivers/accel/ivpu/ivpu_mmu.c
++++ b/drivers/accel/ivpu/ivpu_mmu.c
+@@ -65,7 +65,7 @@
+ #define IVPU_MMU_IDR5_REF_FPGA		0x00800075
+ 
+ #define IVPU_MMU_CDTAB_ENT_SIZE		64
+-#define IVPU_MMU_CDTAB_ENT_COUNT_LOG2	8 /* 256 entries */
++#define IVPU_MMU_CDTAB_ENT_COUNT_LOG2	7 /* 128 entries */
+ #define IVPU_MMU_CDTAB_ENT_COUNT	((u32)1 << IVPU_MMU_CDTAB_ENT_COUNT_LOG2)
+ 
+ #define IVPU_MMU_STREAM_ID0		0
+@@ -700,7 +700,7 @@ static int ivpu_mmu_cdtab_entry_set(struct ivpu_device *vdev, u32 ssid, u64 cd_d
+ 	u64 cd[4];
+ 	int ret = 0;
+ 
+-	if (ssid > IVPU_MMU_CDTAB_ENT_COUNT)
++	if (ssid >= IVPU_MMU_CDTAB_ENT_COUNT)
+ 		return -EINVAL;
+ 
+ 	entry = cdtab->base + (ssid * IVPU_MMU_CDTAB_ENT_SIZE);
+@@ -918,7 +918,7 @@ int ivpu_mmu_disable_ssid_events(struct ivpu_device *vdev, u32 ssid)
+ 	u64 *entry;
+ 	u64 val;
+ 
+-	if (ssid > IVPU_MMU_CDTAB_ENT_COUNT)
++	if (ssid >= IVPU_MMU_CDTAB_ENT_COUNT)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&mmu->lock);

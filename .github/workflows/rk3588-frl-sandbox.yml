@@ -1,0 +1,250 @@
+name: RK3588 FRL sandbox
+
+# Experimental HDMI 2.1 FRL kernel and SD card image (card B). This never
+# touches the stable beta image: it has its own folder (rk3588-frl-sandbox/),
+# its own kernel and its own artifact name. It reuses the beta image builder
+# unchanged, giving it the sandbox kernel packages instead of the beta ones.
+
+on:
+  workflow_dispatch:
+    inputs:
+      armbian_url:
+        description: Armbian .img.xz URL to start from (leave empty for the newest trixie minimal)
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - ".github/workflows/rk3588-frl-sandbox.yml"
+      - "rk3588-frl-sandbox/**"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rk3588-frl-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BOARD: orangepi5-max
+  # armbian/build commit whose "bleedingedge" kernel is Linux 7.4-rc5. The
+  # backports and Collabora's patches were fitted onto exactly this tree.
+  ARMBIAN_BUILD_REF: 1b7b414ee0b8483eea851d3d5284ed6743aaa568
+  LINUX_TAG: v7.4-rc5
+  # Same versions as the beta image, so the sway and MPP caches are shared.
+  SWAY_REF: "1.12"
+  WLROOTS_REF: "0.20.1"
+  MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
+
+jobs:
+  kunit:
+    name: KUnit tests in QEMU
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison bc python3 qemu-system-arm libssl-dev libelf-dev
+
+      - name: Fetch Linux and Armbian's patches
+        run: |
+          git clone -q --depth 1 --branch "$LINUX_TAG" https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
+          git init -q "$RUNNER_TEMP/armbian"
+          git -C "$RUNNER_TEMP/armbian" fetch -q --depth 1 https://github.com/armbian/build "$ARMBIAN_BUILD_REF"
+          git -C "$RUNNER_TEMP/armbian" checkout -q FETCH_HEAD
+
+      - name: Run the DRM KUnit tests
+        run: |
+          bash rk3588-frl-sandbox/kunit.sh "$RUNNER_TEMP/linux" "$RUNNER_TEMP/armbian" \
+            | tee "$RUNNER_TEMP/kunit.log"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### KUnit (DRM suites, arm64 QEMU)'
+            echo '```'
+            grep -E '^\[[0-9:]+\] (Testing complete|Ran|Elapsed)|FAILED|CRASHED' "$RUNNER_TEMP/kunit.log" | tail -n 40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  kernel:
+    name: Build sandbox kernel (Linux 7.4 + FRL)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore kernel packages
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kernel
+          key: rk3588-frl-sandbox-kernel-${{ env.BOARD }}-${{ env.ARMBIAN_BUILD_REF }}-${{ hashFiles('rk3588-frl-sandbox/kernel/**', 'rk3588-frl-sandbox/build-kernel.sh') }}
+
+      - name: Free disk space for the kernel build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Build kernel with Armbian's framework
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          WORK_DIR: ${{ runner.temp }}/armbian
+        run: |
+          mkdir -p "$WORK_DIR"
+          bash rk3588-frl-sandbox/build-kernel.sh "$RUNNER_TEMP/kernel"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-frl-sandbox-kernel
+          path: ${{ runner.temp }}/kernel/*.deb
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  sway:
+    name: Build sway with HDR
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore sway build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sway
+          key: rk3588-sway-${{ env.SWAY_REF }}-${{ env.WLROOTS_REF }}-${{ hashFiles('rk3588/image/build-sway.sh') }}
+
+      - name: Build sway in Debian trixie
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/sway"
+          docker run --rm -e SWAY_REF -e WLROOTS_REF \
+            -v "$PWD/rk3588/image:/scripts:ro" -v "$RUNNER_TEMP/sway:/out" \
+            debian:trixie bash /scripts/build-sway.sh /out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-frl-sandbox-sway
+          path: ${{ runner.temp }}/sway/
+          retention-days: 14
+          if-no-files-found: error
+
+  mpp:
+    name: Build Rockchip MPP
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Restore MPP build
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mpp
+          key: rk3588-mpp-${{ env.MPP_REF }}-${{ hashFiles('rk3588/image/build-mpp.sh') }}
+
+      - name: Build MPP in Debian trixie
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/mpp"
+          docker run --rm -e MPP_REF \
+            -v "$PWD/rk3588/image:/scripts:ro" -v "$RUNNER_TEMP/mpp:/out" \
+            debian:trixie bash /scripts/build-mpp.sh /out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk3588-frl-sandbox-mpp
+          path: ${{ runner.temp }}/mpp/
+          retention-days: 14
+          if-no-files-found: error
+
+  image:
+    name: Build sandbox SD card image
+    needs: [kunit, kernel, sway, mpp]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Find the OpenNOW ARM64 build to use
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rk3588-arm64.yml/runs?branch=main&status=success&per_page=1" \
+            --jq '.workflow_runs[0].id')
+          [[ -n "$run_id" && "$run_id" != null ]] || { echo "No successful ARM64 build on main yet" >&2; exit 1; }
+          echo "Using OpenNOW build from run $run_id"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: opennow-rk3588-arm64
+          run-id: ${{ steps.build.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/opennow
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk3588-frl-sandbox-kernel
+          path: ${{ runner.temp }}/kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk3588-frl-sandbox-sway
+          path: ${{ runner.temp }}/sway
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk3588-frl-sandbox-mpp
+          path: ${{ runner.temp }}/mpp
+
+      - name: Install image tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xz-utils e2fsprogs fdisk
+
+      - name: Build image with the sandbox kernel
+        env:
+          ARMBIAN_URL: ${{ inputs.armbian_url }}
+        run: |
+          debs=("$RUNNER_TEMP"/opennow/*.deb)
+          [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
+          # The sandbox kernel packages carry Armbian's "edge" names, so the
+          # beta builder installs them in place of the 7.3 edge kernel.
+          sudo BOARD="$BOARD" KERNEL_BRANCH=edge SWAY_DIR="$RUNNER_TEMP/sway" \
+            MPP_DIR="$RUNNER_TEMP/mpp" KERNEL_DIR="$RUNNER_TEMP/kernel" \
+            bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
+          # Name the image so it can't be mistaken for the beta one.
+          cd "$RUNNER_TEMP/image-out"
+          for f in opennow-box-*.img.xz; do
+            new=${f/opennow-box-/opennow-box-frl-sandbox-}
+            sudo mv "$f" "$new"
+            sudo rm -f "$f.sha256"
+            sha256sum "$new" | sudo tee "$new.sha256" >/dev/null
+          done
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opennow-box-image-frl-sandbox
+          path: ${{ runner.temp }}/image-out/*
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
