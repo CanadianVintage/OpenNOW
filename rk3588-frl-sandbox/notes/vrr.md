@@ -1,9 +1,9 @@
-# HDMI 2.1 VRR on the RK3588 (sandbox)
+# HDMI 2.1 VRR on the RK3588 (Beta image)
 
 Variable Refresh Rate lets the TV show each frame as soon as it arrives,
 instead of on a fixed 120 Hz beat. For OpenNOW that is what Cloud G-SYNC
 needs on the client side. Neither mainline nor Rockchip's vendor kernel has
-HDMI VRR for the RK3588; this is our own work, in the sandbox only.
+HDMI VRR for the RK3588; this is our own work, in the Beta image only.
 
 ## How it works
 
@@ -29,9 +29,9 @@ Three pieces make that work:
    right away (never shorter than the normal timing). With no new picture,
    the frame repeats at the TV's minimum rate.
 
-The sandbox image turns on `adaptive_sync` in sway
+The Beta image turns on `adaptive_sync` in sway
 (`rootfs/etc/opennow/sway-kiosk.d/50-frl-sandbox-vrr.conf`). sway only uses
-it when the TV reports VRR; otherwise it keeps a fixed refresh rate. The beta
+it when the TV reports VRR; otherwise it keeps a fixed refresh rate. The Stable
 image keeps adaptive sync off.
 
 ## What is tested before the board
