@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 20:53:47 +0000
+Subject: [PATCH 08/11] drm/display: hdmi: Expose vrr_capable for HDMI VRR
+ sinks
+
+Userspace (sway, KWin, Mutter) only turns on adaptive sync for a
+connector whose "vrr_capable" property is 1. Nothing set it for HDMI
+connectors using the HDMI state helpers.
+
+- Bridges get a hdmi_vrr flag. When set, the bridge connector attaches
+  the vrr_capable property.
+- On every hotplug, the HDMI state helper sets vrr_capable from the
+  HF-VSDB VRR range of the sink, and clears it on unplug. Connectors
+  without the property are left alone.
+
+Add KUnit tests for both.
+
+OpenNOW sandbox patch, not from Collabora.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W63qWysuhz49gLgeCxcAQF
+---
+ .../gpu/drm/display/drm_bridge_connector.c    |   6 +
+ .../gpu/drm/display/drm_hdmi_state_helper.c   |  20 +++
+ drivers/gpu/drm/tests/drm_bridge_test.c       |  57 +++++-
+ .../drm/tests/drm_hdmi_state_helper_test.c    | 162 ++++++++++++++++++
+ include/drm/drm_bridge.h                      |   9 +
+ 5 files changed, 250 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/display/drm_bridge_connector.c b/drivers/gpu/drm/display/drm_bridge_connector.c
+index 2cde32bf807e..22835014eccf 100644
+--- a/drivers/gpu/drm/display/drm_bridge_connector.c
++++ b/drivers/gpu/drm/display/drm_bridge_connector.c
+@@ -1233,6 +1233,12 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
+ 					       connector_type, ddc);
+ 		if (ret)
+ 			return ERR_PTR(ret);
++
++		if (bridge_connector->bridge_hdmi->hdmi_vrr) {
++			ret = drm_connector_attach_vrr_capable_property(connector);
++			if (ret)
++				return ERR_PTR(ret);
++		}
+ 	} else {
+ 		ret = drmm_connector_init(drm, connector,
+ 					  &drm_bridge_connector_funcs,
+diff --git a/drivers/gpu/drm/display/drm_hdmi_state_helper.c b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+index e336ff8cb200..0515d5734b4f 100644
+--- a/drivers/gpu/drm/display/drm_hdmi_state_helper.c
++++ b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+@@ -1435,6 +1435,22 @@ drm_atomic_helper_connector_hdmi_clear_audio_infoframe(struct drm_connector *con
+ }
+ EXPORT_SYMBOL(drm_atomic_helper_connector_hdmi_clear_audio_infoframe);
+ 
++/*
++ * Tell userspace whether this sink can use HDMI VRR. Only connectors whose
++ * driver attached the "vrr_capable" property can do VRR at all.
++ */
++static void hdmi_update_vrr_capable(struct drm_connector *connector)
++{
++	const struct drm_hdmi_vrr_cap *vrr = &connector->display_info.hdmi.vrr_cap;
++
++	if (!connector->vrr_capable_property)
++		return;
++
++	drm_connector_set_vrr_capable_property(connector,
++					       connector->display_info.is_hdmi &&
++					       vrr->supported);
++}
++
+ static int
+ drm_atomic_helper_connector_hdmi_update(struct drm_connector *connector,
+ 					struct drm_modeset_acquire_ctx *ctx,
+@@ -1462,6 +1478,8 @@ drm_atomic_helper_connector_hdmi_update(struct drm_connector *connector,
+ 		if (ret)
+ 			drm_warn(connector->dev, "Ignored EDID update error: %d\n", ret);
+ 
++		hdmi_update_vrr_capable(connector);
++
+ 		drm_connector_cec_phys_addr_invalidate(connector);
+ 
+ 		return 0;
+@@ -1476,6 +1494,8 @@ drm_atomic_helper_connector_hdmi_update(struct drm_connector *connector,
+ 
+ 	drm_edid_free(drm_edid);
+ 
++	hdmi_update_vrr_capable(connector);
++
+ 	if (status == connector_status_connected) {
+ 		/*
+ 		 * .detect_ctx() can only ever return a drm_connector_status or
+diff --git a/drivers/gpu/drm/tests/drm_bridge_test.c b/drivers/gpu/drm/tests/drm_bridge_test.c
+index 51212e33a1ae..42ddb85910f0 100644
+--- a/drivers/gpu/drm/tests/drm_bridge_test.c
++++ b/drivers/gpu/drm/tests/drm_bridge_test.c
+@@ -544,10 +544,10 @@ drm_test_bridge_chain_init(struct kunit *test, unsigned int num_bridges,
+ }
+ 
+ static struct drm_bridge_init_priv *
+-__drm_test_bridge_hdmi_init(struct kunit *test, const struct drm_bridge_funcs *funcs,
+-			    unsigned int supported_formats, int max_bpc,
+-			    enum hdmi_version hdmi_ver,
+-			    unsigned long long max_tmds_char_rate)
++drm_test_bridge_hdmi_init_vrr(struct kunit *test, const struct drm_bridge_funcs *funcs,
++			      unsigned int supported_formats, int max_bpc,
++			      enum hdmi_version hdmi_ver,
++			      unsigned long long max_tmds_char_rate, bool hdmi_vrr)
+ {
+ 	struct drm_bridge_init_priv *priv;
+ 	struct drm_encoder *enc;
+@@ -604,6 +604,7 @@ __drm_test_bridge_hdmi_init(struct kunit *test, const struct drm_bridge_funcs *f
+ 	bridge->product = "KUnit";
+ 	bridge->supported_hdmi_ver = hdmi_ver;
+ 	bridge->max_tmds_char_rate = max_tmds_char_rate;
++	bridge->hdmi_vrr = hdmi_vrr;
+ 
+ 	ret = drm_kunit_bridge_add(test, bridge);
+ 	if (ret)
+@@ -624,6 +625,17 @@ __drm_test_bridge_hdmi_init(struct kunit *test, const struct drm_bridge_funcs *f
+ 	return priv;
+ }
+ 
++static struct drm_bridge_init_priv *
++__drm_test_bridge_hdmi_init(struct kunit *test, const struct drm_bridge_funcs *funcs,
++			    unsigned int supported_formats, int max_bpc,
++			    enum hdmi_version hdmi_ver,
++			    unsigned long long max_tmds_char_rate)
++{
++	return drm_test_bridge_hdmi_init_vrr(test, funcs, supported_formats,
++					     max_bpc, hdmi_ver,
++					     max_tmds_char_rate, false);
++}
++
+ static struct drm_bridge_init_priv *
+ drm_test_bridge_hdmi_init(struct kunit *test, const struct drm_bridge_funcs *funcs,
+ 			  unsigned int supported_formats, int max_bpc)
+@@ -1537,12 +1549,49 @@ static void drm_test_bridge_connector_hdmi_missing_scrambler(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, PTR_ERR_OR_ZERO(priv), -EINVAL);
+ }
+ 
++/*
++ * OpenNOW sandbox: test that an HDMI bridge that can do VRR gets the
++ * "vrr_capable" connector property, starting at 0 until a VRR sink is
++ * plugged in, and that other HDMI bridges don't get it.
++ */
++static void drm_test_bridge_connector_hdmi_vrr_capable(struct kunit *test)
++{
++	struct drm_bridge_init_priv *priv;
++	u64 val;
++
++	priv = drm_test_bridge_hdmi_init_vrr(test, &drm_test_bridge_hdmi_scrambler_funcs,
++					     BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444), 8,
++					     HDMI_VERSION_2_0, 0, true);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv);
++
++	KUNIT_ASSERT_NOT_NULL(test, priv->connector->vrr_capable_property);
++	KUNIT_ASSERT_EQ(test,
++			drm_object_property_get_value(&priv->connector->base,
++						      priv->connector->vrr_capable_property,
++						      &val), 0);
++	KUNIT_EXPECT_EQ(test, val, 0);
++}
++
++static void drm_test_bridge_connector_hdmi_no_vrr(struct kunit *test)
++{
++	struct drm_bridge_init_priv *priv;
++
++	priv = __drm_test_bridge_hdmi_init(test, &drm_test_bridge_hdmi_scrambler_funcs,
++					   BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444), 8,
++					   HDMI_VERSION_2_0, 0);
++	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv);
++
++	KUNIT_EXPECT_NULL(test, priv->connector->vrr_capable_property);
++}
++
+ static struct kunit_case drm_bridge_connector_hdmi_tests[] = {
+ 	KUNIT_CASE(drm_test_bridge_connector_hdmi_scrambler),
+ 	KUNIT_CASE(drm_test_bridge_connector_hdmi_no_scrambler),
+ 	KUNIT_CASE(drm_test_bridge_connector_hdmi_max_tmds_char_rate),
+ 	KUNIT_CASE_PARAM(drm_test_bridge_connector_hdmi_missing_scrambler,
+ 			 drm_bridge_connector_hdmi_missing_scrambler_gen_params),
++	KUNIT_CASE(drm_test_bridge_connector_hdmi_vrr_capable),
++	KUNIT_CASE(drm_test_bridge_connector_hdmi_no_vrr),
+ 	{ }
+ };
+ 
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+index 5790b9cd9675..f69296568add 100644
+--- a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
++++ b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+@@ -6058,6 +6058,167 @@ static struct kunit_suite drm_atomic_helper_connector_hdmi_sync_scdc_test_suite
+ 	.test_cases	= drm_atomic_helper_connector_hdmi_sync_scdc_tests,
+ };
+ 
++/*
++ * OpenNOW sandbox: HDMI 2.1 VRR.
++ *
++ * Returns a copy of the 48 Gbps FRL test EDID whose HF-VSDB advertises a
++ * VRR range of @vrr_min..@vrr_max Hz.
++ */
++static const u8 *vrr_test_edid(struct kunit *test, u8 vrr_min, u16 vrr_max)
++{
++	static const u8 hf_oui[] = { 0xd8, 0x5d, 0xc4 };
++	const size_t len = sizeof(test_edid_hdmi_4k_rgb_yuv420_dc_max_600mhz_frl_48gbps);
++	u8 *edid, *db = NULL, sum = 0;
++	size_t i;
++
++	edid = kunit_kzalloc(test, len, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, edid);
++	memcpy(edid, test_edid_hdmi_4k_rgb_yuv420_dc_max_600mhz_frl_48gbps, len);
++
++	for (i = 128; i + 3 < len; i++) {
++		if (!memcmp(&edid[i], hf_oui, sizeof(hf_oui))) {
++			db = &edid[i - 1];
++			break;
++		}
++	}
++	KUNIT_ASSERT_NOT_NULL(test, db);
++	/* The HF-VSDB must be long enough to carry VRRmin and VRRmax */
++	KUNIT_ASSERT_GE(test, db[0] & 0x1f, 10);
++
++	db[9] = (vrr_min & 0x3f) | ((vrr_max >> 8) & 0x3) << 6;
++	db[10] = vrr_max & 0xff;
++
++	for (i = 128; i < 255; i++)
++		sum += edid[i];
++	edid[255] = 0x100 - sum;
++
++	return edid;
++}
++
++static int vrr_test_hotplug(struct drm_connector *connector,
++			    enum drm_connector_status status)
++{
++	struct drm_modeset_acquire_ctx ctx;
++	int ret;
++
++	drm_modeset_acquire_init(&ctx, 0);
++retry:
++	ret = drm_atomic_helper_connector_hdmi_hotplug(connector, &ctx, status);
++	if (ret == -EDEADLK) {
++		ret = drm_modeset_backoff(&ctx);
++		if (!ret)
++			goto retry;
++	}
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++
++	return ret;
++}
++
++static u64 vrr_capable_value(struct kunit *test, struct drm_connector *connector)
++{
++	u64 val;
++
++	KUNIT_ASSERT_EQ(test,
++			drm_object_property_get_value(&connector->base,
++						      connector->vrr_capable_property,
++						      &val), 0);
++	return val;
++}
++
++static struct drm_atomic_helper_connector_hdmi_priv *
++vrr_test_init(struct kunit *test, bool attach)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++
++	priv = drm_kunit_helper_connector_hdmi_init_with_scdc(test,
++				&scdc_read_edid_connector_hdmi_funcs,
++				test_edid_hdmi_4k_rgb_yuv420_dc_max_600mhz_frl_48gbps);
++	KUNIT_ASSERT_NOT_NULL(test, priv);
++
++	if (attach)
++		KUNIT_ASSERT_EQ(test,
++				drm_connector_attach_vrr_capable_property(&priv->connector),
++				0);
++
++	return priv;
++}
++
++/*
++ * Test that plugging in a sink with a 48-144 Hz HDMI VRR range sets the
++ * "vrr_capable" property, and that unplugging it clears the property again.
++ */
++static void drm_test_hdmi_vrr_capable_hotplug(struct kunit *test)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++	struct drm_connector *conn;
++
++	priv = vrr_test_init(test, true);
++	conn = &priv->connector;
++
++	priv->current_edid = vrr_test_edid(test, 48, 144);
++	KUNIT_ASSERT_EQ(test, vrr_test_hotplug(conn, connector_status_connected), 0);
++
++	KUNIT_EXPECT_TRUE(test, conn->display_info.hdmi.vrr_cap.supported);
++	KUNIT_EXPECT_EQ(test, conn->display_info.hdmi.vrr_cap.vrr_min, 48);
++	KUNIT_EXPECT_EQ(test, conn->display_info.hdmi.vrr_cap.vrr_max, 144);
++	KUNIT_EXPECT_EQ(test, vrr_capable_value(test, conn), 1);
++
++	KUNIT_ASSERT_EQ(test, vrr_test_hotplug(conn, connector_status_disconnected), 0);
++	KUNIT_EXPECT_EQ(test, vrr_capable_value(test, conn), 0);
++}
++
++/* Test that a sink without an HDMI VRR range leaves "vrr_capable" at 0 */
++static void drm_test_hdmi_vrr_capable_sink_without_vrr(struct kunit *test)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++	struct drm_connector *conn;
++
++	priv = vrr_test_init(test, true);
++	conn = &priv->connector;
++
++	/* VRRmax of 60 Hz is invalid, so the range is ignored */
++	priv->current_edid = vrr_test_edid(test, 48, 60);
++	KUNIT_ASSERT_EQ(test, vrr_test_hotplug(conn, connector_status_connected), 0);
++	KUNIT_EXPECT_FALSE(test, conn->display_info.hdmi.vrr_cap.supported);
++	KUNIT_EXPECT_EQ(test, vrr_capable_value(test, conn), 0);
++
++	priv->current_edid = test_edid_hdmi_4k_rgb_yuv420_dc_max_600mhz_frl_48gbps;
++	KUNIT_ASSERT_EQ(test, vrr_test_hotplug(conn, connector_status_connected), 0);
++	KUNIT_EXPECT_EQ(test, vrr_capable_value(test, conn), 0);
++}
++
++/*
++ * Test that a connector whose driver can't do VRR gets no "vrr_capable"
++ * property, even with a VRR sink plugged in.
++ */
++static void drm_test_hdmi_vrr_capable_not_attached(struct kunit *test)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++	struct drm_connector *conn;
++
++	priv = vrr_test_init(test, false);
++	conn = &priv->connector;
++
++	priv->current_edid = vrr_test_edid(test, 48, 144);
++	KUNIT_ASSERT_EQ(test, vrr_test_hotplug(conn, connector_status_connected), 0);
++
++	KUNIT_EXPECT_TRUE(test, conn->display_info.hdmi.vrr_cap.supported);
++	KUNIT_EXPECT_NULL(test, conn->vrr_capable_property);
++}
++
++static struct kunit_case drm_atomic_helper_connector_hdmi_vrr_tests[] = {
++	KUNIT_CASE(drm_test_hdmi_vrr_capable_hotplug),
++	KUNIT_CASE(drm_test_hdmi_vrr_capable_sink_without_vrr),
++	KUNIT_CASE(drm_test_hdmi_vrr_capable_not_attached),
++	{ }
++};
++
++static struct kunit_suite drm_atomic_helper_connector_hdmi_vrr_test_suite = {
++	.name		= "drm_atomic_helper_connector_hdmi_vrr",
++	.test_cases	= drm_atomic_helper_connector_hdmi_vrr_tests,
++};
++
+ kunit_test_suites(
+ 	&drm_atomic_helper_connector_hdmi_check_test_suite,
+ 	&drm_atomic_helper_connector_hdmi_reset_test_suite,
+@@ -6065,6 +6226,7 @@ kunit_test_suites(
+ 	&drm_atomic_helper_connector_hdmi_infoframes_test_suite,
+ 	&drm_atomic_helper_connector_hdmi_scrambling_test_suite,
+ 	&drm_atomic_helper_connector_hdmi_sync_scdc_test_suite,
++	&drm_atomic_helper_connector_hdmi_vrr_test_suite,
+ );
+ 
+ MODULE_AUTHOR("Maxime Ripard <mripard@kernel.org>");
+diff --git a/include/drm/drm_bridge.h b/include/drm/drm_bridge.h
+index cbac97f98638..96363fb7d4ea 100644
+--- a/include/drm/drm_bridge.h
++++ b/include/drm/drm_bridge.h
+@@ -1302,6 +1302,15 @@ struct drm_bridge {
+ 	 */
+ 	bool hdmi_full_color_10bpc_only;
+ 
++	/**
++	 * @hdmi_vrr: The bridge and the CRTC feeding it support HDMI 2.1
++	 * Variable Refresh Rate: the bridge sends the VTEM packet and the CRTC
++	 * stretches the vertical front porch when VRR_ENABLED is set. The
++	 * bridge connector then exposes the "vrr_capable" property. This is
++	 * only relevant if @DRM_BRIDGE_OP_HDMI is set.
++	 */
++	bool hdmi_vrr;
++
+ 	/**
+ 	 * @max_bpc: Maximum bits per char the HDMI bridge supports. Allowed
+ 	 * values are 8, 10 and 12. This is only relevant if

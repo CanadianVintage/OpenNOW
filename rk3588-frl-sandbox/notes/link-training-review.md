@@ -51,16 +51,45 @@ LTS:4 (lower the rate), LTS:P (passed, watch for retrain), LTS:L (give up).
 
 ## The >10 Gbps/lane flicker (why Collabora capped at 40G)
 
-We lifted the cap, as decided. Static reading points at these candidates,
-to check on the board in this order:
+We lifted the cap, as decided. A register-by-register comparison of the 48G
+path with the vendor driver (Dec 4) found:
 
-1. **10-bit at 12G.** The vendor glue tells the PHY/VOP about 10-bit colour
-   in FRL mode (`COLOR_DEPTH_10BIT | HDMI_FRL_MODE` in its bus width). Check
-   whether the flicker only happens at 10-bit, or also at 8-bit 4K120.
-2. **VOP2 clocks at 48G.** Collabora scales VOP2's ACLK for FRL. A flicker
-   (rather than no picture) points at the pixel pipeline running short of
-   bandwidth. Compare the ACLK and DCLK rates in `/sys/kernel/debug/clk`
-   with the vendor kernel at the same mode.
+- **PHY registers: identical.** Every CMN and lane register the vendor's
+  LCPLL FRL setup writes at 48G has the same value in Collabora's code, and
+  the TxFFE tables are the same. So the 12G signal itself is set up the same.
+- **Controller link setup: identical** (`LINK_CONFIG0` FRL and 4-lane bits,
+  the 50 ms PHY settle aside, see point 7 above).
+- **One real difference: the colour depth in FRL mode.** The PHY's pixel
+  clock generator (`CMN_REG(0086)` `PLL_PCG_CLK_SEL`) is set from the colour
+  depth. The vendor passes 10-bit in FRL mode; Collabora's glue only passed
+  it in TMDS mode, so 10-bit over FRL ran with the 8-bit setting. With the
+  40G cap, 4K120 only fits at 8 bits, which hides the bug. At 48G the core
+  picks 10 bits for 4K120. That matches "flicker above 10 Gbps per lane".
+
+**Fix (patch 0011):** the glue now passes the colour depth in FRL mode too,
+and keeps it when link training steps the rate down. It can be switched off
+at runtime for an A/B test, without rebuilding:
+
+```sh
+echo N | sudo tee /sys/module/rockchipdrm/parameters/frl_phy_bpc   # Collabora's behaviour
+echo Y | sudo tee /sys/module/rockchipdrm/parameters/frl_phy_bpc   # fixed (default)
+```
+
+It takes effect on the next mode change (change the mode, or unplug and
+replug the HDMI cable).
+
+Other candidates, if the flicker stays with the fix:
+
+1. **VOP2 pixel clock above 600 MHz.** The vendor sets the VOP2 DCLK source
+   to a quarter of the pixel clock above 600 MHz (297 MHz for 4K120). The
+   mainline driver asks for the full pixel clock (1188 MHz for 4K120). For
+   4K144 (1279.872 MHz) the RK3588 PLL table has no exact rate, so the real
+   refresh rate may come out lower (for example 135 Hz). Check
+   `sudo cat /sys/kernel/debug/clk/dclk_vop0/clk_rate` (or `dclk_vop1`)
+   against the mode's pixel clock.
+2. **VOP2 ACLK.** Collabora raises ACLK to 750 MHz for FRL. A flicker
+   (rather than no picture) can mean the pixel pipeline runs short of
+   bandwidth. Compare `/sys/kernel/debug/clk/aclk_vop/clk_rate`.
 3. **TxFFE level.** If training settles at a high FFE level at 12G, the
    signal may be marginal for that cable. The kernel debug log prints the
    level. Try a certified Ultra High Speed cable first.
@@ -70,4 +99,5 @@ to check on the board in this order:
 - `dmesg | grep -i -E 'frl|lts'` with `drm.debug=0x104`, at 4K60, 4K120 and
   4K144, 8-bit and 10-bit.
 - The FRL rate the TV reports in its info screen.
-- Whether a flicker appears, and at which rate (40G vs 48G).
+- Whether a flicker appears, and at which rate (40G vs 48G), with
+  `frl_phy_bpc` on and off.
