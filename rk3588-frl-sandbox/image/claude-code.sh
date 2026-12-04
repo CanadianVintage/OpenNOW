@@ -28,8 +28,25 @@ fi
 chmod 0644 "$claude_key"
 echo "deb [signed-by=$claude_key] https://downloads.claude.ai/claude-code/apt/stable stable main" \
   > /etc/apt/sources.list.d/claude-code.list
+# Armbian's own repository also carries a claude-code package. Always take
+# Anthropic's signed one.
+cat > /etc/apt/preferences.d/claude-code <<'PIN'
+Package: claude-code
+Pin: origin downloads.claude.ai
+Pin-Priority: 990
+PIN
 apt-get update
+apt-cache policy claude-code
 apt-get install -y --no-install-recommends claude-code
+# Check the package installed is byte for byte the one in Anthropic's signed
+# index, whichever mirror apt fetched it from.
+claude_deb=$(ls /var/cache/apt/archives/claude-code_*.deb)
+claude_sum=$(sha256sum "$claude_deb" | cut -d' ' -f1)
+for f in /var/lib/apt/lists/downloads.claude.ai_*Packages*; do
+  /usr/lib/apt/apt-helper cat-file "$f"
+done | grep -x "SHA256: $claude_sum" >/dev/null \
+  || { echo "$(basename "$claude_deb") isn't the package Anthropic's repository lists" >&2; exit 1; }
+echo "$(basename "$claude_deb") matches Anthropic's repository (sha256 $claude_sum)"
 # Prove the arm64 binary runs on this Debian, without leaving any config behind.
 claude_home=$(mktemp -d)
 HOME="$claude_home" claude --version
