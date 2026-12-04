@@ -226,11 +226,16 @@ jobs:
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
+          # Work on a copy of the beta builder, so the sandbox's extra files
+          # (rk3588-frl-sandbox/rootfs/, such as sway's adaptive sync) never
+          # end up in rk3588/image itself.
+          cp -r rk3588/image "$RUNNER_TEMP/image-src"
+          cp -r rk3588-frl-sandbox/rootfs/. "$RUNNER_TEMP/image-src/rootfs/"
           # The sandbox kernel packages carry Armbian's "edge" names, so the
           # beta builder installs them in place of the 7.3 edge kernel.
           sudo BOARD="$BOARD" KERNEL_BRANCH=edge SWAY_DIR="$RUNNER_TEMP/sway" \
             MPP_DIR="$RUNNER_TEMP/mpp" KERNEL_DIR="$RUNNER_TEMP/kernel" \
-            bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
+            bash "$RUNNER_TEMP/image-src/build-image.sh" "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
           # Name the image so it can't be mistaken for the beta one.
           cd "$RUNNER_TEMP/image-out"
           for f in opennow-box-*.img.xz; do
