@@ -6,13 +6,15 @@
 #
 # Installed from Anthropic's signed apt repository (stable channel), as in
 # https://code.claude.com/docs/en/setup#install-with-linux-package-managers
-# No credentials go into the image: you sign in on the board with `remote`.
-# Update later with: apt update && apt upgrade claude-code
+# No credentials go into the image. Remote Control starts at every boot
+# (claude-remote.service); the first time, you sign Claude Code in from your
+# phone at http://opennow-box.local (claude-signin.service), with no login on
+# the box. Update Claude Code later with: apt update && apt upgrade claude-code
 # ---------------------------------------------------------------------------
 claude_key=/etc/apt/keyrings/claude-code.asc
 claude_fpr=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl gnupg tmux
+apt-get install -y --no-install-recommends ca-certificates curl gnupg tmux avahi-daemon python3
 install -d -m 0755 /etc/apt/keyrings
 curl -fsSL --retry 3 https://downloads.claude.ai/keys/claude-code.asc -o "$claude_key"
 gnupg_tmp=$(mktemp -d)
@@ -32,6 +34,19 @@ apt-get install -y --no-install-recommends claude-code
 claude_home=$(mktemp -d)
 HOME="$claude_home" claude --version
 rm -rf "$claude_home"
-command -v remote
+
+# Start Remote Control at boot, and the one-time sign-in page while needed.
+install -d -m 0700 /root/board-test
+systemctl enable claude-remote.service claude-signin.service avahi-daemon.service
+
+# Nobody logs in, so the default root password is never changed: turn off SSH
+# password logins (rootfs/etc/ssh/sshd_config.d/50-opennow-beta.conf). That
+# only works if sshd reads the folder before its own settings.
+if [[ -f /etc/ssh/sshd_config ]]; then
+  awk '/^[[:space:]]*Include[[:space:]]+\/etc\/ssh\/sshd_config\.d\// { inc = 1 }
+       /^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication)[[:space:]]/ && !inc { bad = 1 }
+       END { exit (inc && !bad) ? 0 : 1 }' /etc/ssh/sshd_config \
+    || { echo "sshd_config doesn't read sshd_config.d first; password logins would stay on" >&2; exit 1; }
+fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*

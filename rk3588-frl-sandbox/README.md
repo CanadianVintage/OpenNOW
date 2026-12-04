@@ -15,37 +15,50 @@ off, put the Stable card back in.
 Open the repository's **Actions** tab, pick **RK3588 Beta image**, open the
 newest green run and download **opennow-box-image-beta**. Inside is
 `opennow-box-beta-orangepi5-max-<version>.img.xz` and its `.sha256` checksum.
-Flash it to its own microSD card. Log in over SSH as on Stable
-(`ssh root@opennow-box.local`, see `rk3588/README.md`).
+Flash it to its own microSD card.
 
-## Claude Code on the board
+## Claude Code on the board (no login needed)
 
 The Beta image comes with [Claude Code](https://code.claude.com/docs/en/setup)
-installed from Anthropic's signed apt repository, so Claude can run board
-tests through [Remote Control](https://code.claude.com/docs/en/remote-control)
-while you watch from the Claude app. No account or key is in the image; you
-sign in once on the board.
+installed from Anthropic's signed apt repository. It starts
+[Remote Control](https://code.claude.com/docs/en/remote-control) by itself at
+every boot, so Claude can run board tests while you follow along in the
+Claude app. You never log in to the box, and nothing needs the TV, so it
+works even when there's no picture. No account or key is in the image.
 
-Over SSH, run:
+**First boot only: sign Claude in from your phone.**
 
-```
-remote
-```
+1. Plug the box into your router and power it on. Give it a few minutes.
+2. On your phone, on the same Wi-Fi, open **http://opennow-box.local** in the
+   browser. If that doesn't load, find **opennow-box** in your router's list
+   of devices and open `http://<its IP address>` instead.
+3. The page shows Claude Code's screen on the box. Tap the sign-in link and
+   sign in to your Claude account. If the page then shows a code, copy it,
+   paste it into the box on the sign-in page and tap **Send**.
+4. Tap **Yes** for each yes/no question ("Trust ...?" and "Enable Remote
+   Control?").
+5. The page says **All set** and switches itself off. Open the Claude app:
+   the session is called **OpenNOW Beta box**.
 
-- The first time, it prints a sign-in link. Open it on your phone or
-  computer, sign in to your Claude account, and paste the code back if the
-  page shows one. It then asks two one-time questions: answer `y` to
-  "Trust ...?" and `y` to "Enable Remote Control?".
-- It shows a link and, if you press the spacebar, a QR code. The session
-  also appears as **OpenNOW Beta box** in the Claude app and at
-  [claude.ai/code](https://claude.ai/code).
-- It runs inside tmux, so it keeps going after you close SSH. Press
-  `Ctrl-b` then `d` to get your prompt back. Run `remote` again to go back
-  to it, and `remote stop` to stop it.
+After that, Remote Control comes back by itself on every boot. If the Claude
+sign-in ever ends, the sign-in page comes back on until you sign in again.
 
-Claude works in `~/board-test` on the box and asks before it runs anything.
-Remote Control needs a Pro, Max, Team or Enterprise plan. To update Claude
-Code later: `apt update && apt upgrade claude-code`.
+How it works: `claude-remote.service` runs `claude remote-control` (as root,
+in `/root/board-test`) inside a tmux session, signing in first when needed.
+`claude-signin.service` (`/usr/local/libexec/claude-signin-page`) serves the
+sign-in page on port 80 only while Claude Code isn't signed in and set up,
+and lets the page type only plain text into that one terminal. Claude asks
+before it runs anything on the box. Remote Control needs a Pro, Max, Team or
+Enterprise plan.
+
+**SSH.** Because nobody logs in, the box's default root password is never
+changed, so Beta turns off password logins over SSH
+(`/etc/ssh/sshd_config.d/50-opennow-beta.conf`). Claude Code through Remote
+Control is the way in. A keyboard on the box should still be able to log in on the text
+console (Ctrl+Alt+F2) if the TV shows a picture.
+
+To update Claude Code later, ask Claude to run
+`apt update && apt upgrade claude-code`.
 
 ## What's in the kernel
 
@@ -104,9 +117,10 @@ pull requests that touch this folder, or by hand from the Actions tab:
   patch folders as user patches. The packages keep Armbian's "edge" names so
   the Stable image builder installs them unchanged.
 - **Image**: a copy of the Stable `rk3588/image/` builder, given the Beta
-  kernel, the extra files in `rootfs/` (sway's adaptive sync and the
-  `remote` command) and `image/claude-code.sh`, which the copy runs at the
-  end of its chroot step to install Claude Code and tmux. The Stable folder
+  kernel, the extra files in `rootfs/` (sway's adaptive sync, the Claude
+  Code services and sign-in page, the SSH setting) and
+  `image/claude-code.sh`, which the copy runs at the end of its chroot step
+  to install Claude Code, tmux and avahi (for `opennow-box.local`). The Stable folder
   itself is never changed. The artifact is `opennow-box-image-beta` and the
   file is named `opennow-box-beta-orangepi5-max-<version>.img.xz`.
 

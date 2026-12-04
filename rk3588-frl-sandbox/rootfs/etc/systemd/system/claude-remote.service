@@ -1,0 +1,20 @@
+# Beta image only: Claude Code Remote Control, started at every boot.
+# It runs inside a tmux session so Claude Code has a terminal; the first time,
+# that terminal signs in through the page claude-signin.service serves.
+[Unit]
+Description=Claude Code Remote Control (Beta image)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=forking
+Environment=HOME=/root
+WorkingDirectory=/root/board-test
+ExecStart=/usr/bin/tmux -L claude-remote -f /etc/opennow/claude-remote.tmux.conf \
+  new-session -d -s claude-remote -x 500 -y 50 /usr/local/libexec/claude-remote-session
+ExecStop=/usr/bin/tmux -L claude-remote kill-server
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

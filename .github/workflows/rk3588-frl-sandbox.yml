@@ -229,8 +229,9 @@ jobs:
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
           # Work on a copy of the Stable builder, so Beta's extra files
-          # (rk3588-frl-sandbox/rootfs/: sway's adaptive sync and the `remote`
-          # command) and its Claude Code install never end up in rk3588/image.
+          # (rk3588-frl-sandbox/rootfs/: sway's adaptive sync, the Claude Code
+          # services, the SSH setting) and its Claude Code install never end
+          # up in rk3588/image.
           cp -r rk3588/image "$RUNNER_TEMP/image-src"
           cp -r rk3588-frl-sandbox/rootfs/. "$RUNNER_TEMP/image-src/rootfs/"
           cat rk3588-frl-sandbox/image/claude-code.sh >> "$RUNNER_TEMP/image-src/configure-rootfs.sh"

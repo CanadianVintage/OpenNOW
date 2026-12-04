@@ -1,0 +1,19 @@
+# Beta image only: a one-time page on the home network (http://opennow-box.local)
+# for signing Claude Code in from a phone, with no login on the box. It only
+# starts while Claude Code isn't signed in and set up, and stops by itself
+# once Remote Control is running.
+[Unit]
+Description=Claude sign-in page for the Beta image (port 80)
+Wants=network-online.target
+After=network-online.target claude-remote.service
+
+[Service]
+Type=simple
+Environment=HOME=/root
+ExecCondition=/usr/local/libexec/claude-signin-page --needed
+ExecStart=/usr/local/libexec/claude-signin-page
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

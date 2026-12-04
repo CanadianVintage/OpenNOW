@@ -1,0 +1,264 @@
+#!/usr/bin/python3 -I
+"""One-time Claude sign-in page for the Beta image (claude-signin.service).
+
+Serves http://opennow-box.local (port 80) on the home network. The page shows
+the terminal Claude Code runs in (the claude-remote tmux session, see
+claude-remote.service), with its sign-in link, and sends what you type back to
+it. That lets you sign in from a phone with no login on the box and no picture
+on the TV.
+
+The page only runs while it is needed. Once Claude Code is signed in and
+Remote Control is running, it writes /var/lib/opennow/claude-remote-ready and
+stops, so the terminal is no longer reachable from the network.
+
+  claude-signin-page --needed   exit 0 if the page is needed, 1 if not
+  claude-signin-page            serve the page until setup is done
+"""
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+MARKER = os.environ.get("CLAUDE_SIGNIN_MARKER", "/var/lib/opennow/claude-remote-ready")
+TMUX = ["tmux", "-L", "claude-remote"]
+TARGET = "claude-remote"
+PORT = int(os.environ.get("CLAUDE_SIGNIN_PORT", "80"))
+# Remote Control is up when its terminal shows a claude.ai/code link and no
+# question is waiting, for this many checks in a row (5 s apart).
+DONE_CHECKS = 6
+PROMPT = re.compile(r"\(y/n\)|\[y/N\]|paste code|spawn mode for this project", re.I)
+MAX_INPUT = 4000
+
+
+def signed_in():
+    try:
+        return subprocess.run(["claude", "auth", "status"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def screen():
+    try:
+        out = subprocess.run(TMUX + ["capture-pane", "-p", "-J", "-t", TARGET, "-S", "-200"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if out.returncode != 0:
+        return ""
+    lines = [line.rstrip() for line in out.stdout.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def looks_done(text):
+    # Done once Remote Control's claude.ai/code link comes after the last
+    # question (questions already answered stay on the screen above it).
+    last_link = last_prompt = -1
+    for i, line in enumerate(text.splitlines()):
+        if "claude.ai/code" in line:
+            last_link = i
+        if PROMPT.search(line):
+            last_prompt = i
+    return last_link > last_prompt
+
+
+def send(text, enter):
+    if text:
+        subprocess.run(TMUX + ["send-keys", "-t", TARGET, "-l", "--", text], timeout=10)
+    if enter:
+        subprocess.run(TMUX + ["send-keys", "-t", TARGET, "Enter"], timeout=10)
+
+
+PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude sign-in</title>
+<style>
+:root { --bg: #fafaf7; --fg: #1f1f1c; --muted: #6b6a64; --box: #fff; --line: #d8d6cc; --accent: #c15f3c; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #1c1c1a; --fg: #ecebe4; --muted: #a3a197; --box: #262624; --line: #3d3c37; --accent: #e08a65; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+       font: 16px/1.45 system-ui, -apple-system, sans-serif; }
+main { max-width: 760px; margin: 0 auto; }
+h1 { font-size: 1.3rem; margin: 0 0 8px; }
+ol { padding-left: 1.2em; margin: 0 0 12px; }
+li { margin: 4px 0; }
+pre { background: var(--box); border: 1px solid var(--line); border-radius: 8px; padding: 10px;
+      white-space: pre-wrap; word-break: break-all; font-size: 13px; min-height: 8em;
+      max-height: 55vh; overflow-y: auto; }
+a { color: var(--accent); }
+form { display: flex; gap: 8px; flex-wrap: wrap; }
+input { flex: 1 1 220px; font-size: 16px; padding: 10px; border-radius: 8px;
+        border: 1px solid var(--line); background: var(--box); color: var(--fg); }
+button { font-size: 16px; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line);
+         background: var(--box); color: var(--fg); }
+button.main { background: var(--accent); border-color: var(--accent); color: #fff; }
+#done { display: none; padding: 12px; border-radius: 8px; border: 1px solid var(--accent); }
+.muted { color: var(--muted); font-size: 14px; }
+</style></head>
+<body><main>
+<h1>Sign in to Claude on your OpenNOW Beta box</h1>
+<div id="done"><strong>All set.</strong> Remote Control is running. Open the Claude app and look
+for <strong>OpenNOW Beta box</strong>. This page now switches itself off.</div>
+<div id="steps">
+<ol>
+<li>Tap the sign-in link in the box below and sign in to your Claude account.</li>
+<li>If the page then shows a code, copy it, paste it here and tap <strong>Send</strong>.</li>
+<li>When the box asks a yes/no question, tap <strong>Yes</strong>.</li>
+</ol>
+</div>
+<pre id="screen">Loading...</pre>
+<form id="form">
+<input id="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste the code here">
+<button class="main" type="submit">Send</button>
+<button type="button" id="yes">Yes</button>
+</form>
+<p class="muted">This is Claude Code's own screen on the box. The page only works until
+Remote Control is set up, then it switches off.</p>
+</main>
+<script>
+const screenEl = document.getElementById("screen");
+function render(text) {
+  const esc = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  screenEl.innerHTML = esc.replace(/https:\\/\\/[^\\s"'<>]+/g,
+    u => '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>');
+}
+async function poll() {
+  try {
+    const r = await fetch("screen", {cache: "no-store"});
+    const d = await r.json();
+    const atBottom = screenEl.scrollTop + screenEl.clientHeight >= screenEl.scrollHeight - 20;
+    render(d.text || "(starting...)");
+    if (atBottom) screenEl.scrollTop = screenEl.scrollHeight;
+    if (d.done) {
+      document.getElementById("done").style.display = "block";
+      document.getElementById("steps").style.display = "none";
+      document.getElementById("form").style.display = "none";
+    }
+  } catch (e) {
+    screenEl.textContent = "The box isn't answering. If you're done, it has switched this page off.";
+  }
+}
+async function send(text, enter) {
+  const body = new URLSearchParams({text: text, enter: enter ? "1" : "0"});
+  await fetch("send", {method: "POST", body: body});
+  setTimeout(poll, 500);
+}
+document.getElementById("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const t = document.getElementById("text");
+  send(t.value.trim(), true);
+  t.value = "";
+});
+document.getElementById("yes").addEventListener("click", () => send("y", true));
+poll();
+setInterval(poll, 2000);
+</script>
+</body></html>
+"""
+
+
+class State:
+    done = False
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "opennow-claude-signin"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    def reply(self, code, body, ctype):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self.reply(200, PAGE, "text/html; charset=utf-8")
+        elif self.path == "/screen":
+            text = "" if State.done else screen()
+            self.reply(200, json.dumps({"text": text, "done": State.done}), "application/json")
+        else:
+            self.reply(404, "Not found\n", "text/plain")
+
+    def do_POST(self):
+        if self.path != "/send":
+            self.reply(404, "Not found\n", "text/plain")
+            return
+        if State.done:
+            self.reply(409, "Setup is done\n", "text/plain")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_INPUT * 4:
+            self.reply(413, "Too long\n", "text/plain")
+            return
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        text = (form.get("text") or [""])[0][:MAX_INPUT]
+        # Only printable text: no control keys, so the page can't do more than type.
+        text = "".join(ch for ch in text if ch.isprintable())
+        send(text, (form.get("enter") or ["0"])[0] == "1")
+        self.reply(204, "", "text/plain")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class Server6(Server):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        # Both IPv6 and IPv4.
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def watch(server):
+    good = 0
+    while True:
+        time.sleep(5)
+        good = good + 1 if looks_done(screen()) and signed_in() else 0
+        if good >= DONE_CHECKS:
+            break
+    os.makedirs(os.path.dirname(MARKER), exist_ok=True)
+    with open(MARKER, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z\n"))
+    State.done = True
+    print("Remote Control is set up; the sign-in page stops in 60 seconds.", flush=True)
+    time.sleep(60)
+    server.shutdown()
+
+
+def main():
+    if sys.argv[1:] == ["--needed"]:
+        sys.exit(1 if os.path.exists(MARKER) and signed_in() else 0)
+    if sys.argv[1:]:
+        sys.exit("usage: claude-signin-page [--needed]")
+    try:
+        server = Server6(("::", PORT), Handler)
+    except OSError:
+        # IPv6 turned off on this box.
+        server = Server(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=watch, args=(server,), daemon=True).start()
+    print("Claude sign-in page on port %d" % PORT, flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
