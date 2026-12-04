@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:14:03 +0100
+Subject: [PATCH 188/260] drm/i915: Convert to atomic_create_state
+
+The i915 connector initialization uses
+__drm_atomic_helper_connector_reset() to set up the initial state
+during connector allocation. However, it only needs to initialize
+the state, not reset it.
+
+Switch to __drm_atomic_helper_connector_state_init() and assign
+connector->state explicitly, matching what atomic_create_state
+expects.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-33-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 0a238a33292560b05efc79b2d62c62ed2f01513f)
+---
+ drivers/gpu/drm/i915/display/intel_connector.c | 6 ++++--
+ drivers/gpu/drm/i915/display/intel_sdvo.c      | 6 ++++--
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_connector.c b/drivers/gpu/drm/i915/display/intel_connector.c
+index a287884c0045..388911850b03 100644
+--- a/drivers/gpu/drm/i915/display/intel_connector.c
++++ b/drivers/gpu/drm/i915/display/intel_connector.c
+@@ -91,8 +91,10 @@ static int intel_connector_init(struct intel_connector *connector)
+ 	if (!conn_state)
+ 		return -ENOMEM;
+ 
+-	__drm_atomic_helper_connector_reset(&connector->base,
+-					    &conn_state->base);
++	__drm_atomic_helper_connector_state_init(&conn_state->base,
++						 &connector->base);
++
++	connector->base.state = &conn_state->base;
+ 
+ 	intel_panel_init_alloc(connector);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_sdvo.c b/drivers/gpu/drm/i915/display/intel_sdvo.c
+index 3075ef04df56..7b97f531acbf 100644
+--- a/drivers/gpu/drm/i915/display/intel_sdvo.c
++++ b/drivers/gpu/drm/i915/display/intel_sdvo.c
+@@ -2790,8 +2790,10 @@ static struct intel_sdvo_connector *intel_sdvo_connector_alloc(void)
+ 		return NULL;
+ 	}
+ 
+-	__drm_atomic_helper_connector_reset(&sdvo_connector->base.base,
+-					    &conn_state->base.base);
++	__drm_atomic_helper_connector_state_init(&conn_state->base.base,
++						 &sdvo_connector->base.base);
++
++	sdvo_connector->base.base.state = &conn_state->base.base;
+ 
+ 	intel_panel_init_alloc(&sdvo_connector->base);
+ 

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:42 +0100
+Subject: [PATCH 168/260] drm/fsl-dcu: Switch to
+ drm_atomic_helper_connector_create_state
+
+The fsl-dcu connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-12-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 6b60795fbb0cd632989ee5280938568a16f1e554)
+---
+ drivers/gpu/drm/fsl-dcu/fsl_dcu_drm_rgb.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/fsl-dcu/fsl_dcu_drm_rgb.c b/drivers/gpu/drm/fsl-dcu/fsl_dcu_drm_rgb.c
+index c64264541fe2..9b5ca262d619 100644
+--- a/drivers/gpu/drm/fsl-dcu/fsl_dcu_drm_rgb.c
++++ b/drivers/gpu/drm/fsl-dcu/fsl_dcu_drm_rgb.c
+@@ -50,11 +50,11 @@ static void fsl_dcu_drm_connector_destroy(struct drm_connector *connector)
+ }
+ 
+ static const struct drm_connector_funcs fsl_dcu_drm_connector_funcs = {
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 	.destroy = fsl_dcu_drm_connector_destroy,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+-	.reset = drm_atomic_helper_connector_reset,
+ };
+ 
+ static int fsl_dcu_drm_connector_get_modes(struct drm_connector *connector)

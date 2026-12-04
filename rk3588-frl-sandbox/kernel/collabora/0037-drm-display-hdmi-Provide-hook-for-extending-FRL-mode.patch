@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Date: Wed, 25 Mar 2026 01:34:26 +0200
+Subject: [PATCH 37/56] drm/display: hdmi: Provide hook for extending FRL mode
+ validation
+
+Add the .frl_rate_valid() hook to struct drm_connector_hdmi_funcs,
+mirroring the existing .tmds_char_rate_valid() pattern.
+
+The HDMI connector helpers already determine the FRL rate range
+supported jointly by the Source and the Sink for a given mode, but some
+drivers may need to apply further constraints on top of that, e.g. a
+bridge or encoder may only support a subset of the FRL rates within that
+range due to internal hardware or link limitations.
+
+This hook lets such drivers validate the mode against the computed
+[min_frl_rate, max_frl_rate] range and, optionally, request a specific
+preferred rate via the new pref_frl_rate output parameter, instead of
+the core always defaulting to the maximum available rate.
+
+Signed-off-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+(cherry picked from commit 35794cefe01d1392d8ce467cc51668a6d398d4c9)
+---
+ .../gpu/drm/display/drm_hdmi_state_helper.c   | 20 ++++++++++---
+ include/drm/drm_connector.h                   | 29 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/display/drm_hdmi_state_helper.c b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+index 32ae2ddd9b5b..f89d52099c44 100644
+--- a/drivers/gpu/drm/display/drm_hdmi_state_helper.c
++++ b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+@@ -559,12 +559,13 @@ hdmi_clock_valid(const struct drm_connector *connector,
+ 	const struct drm_display_info *info = &connector->display_info;
+ 	const struct drm_connector_hdmi *hdmi = &connector->hdmi;
+ 	const struct drm_connector_hdmi_funcs *funcs = hdmi->funcs;
++	enum drm_mode_status status;
+ 	int ret;
+ 
+ 	if (clock > HDMI_2_0_TMDS_CHAR_RATE_MAX_HZ ||
+ 	    (hdmi->max_tmds_char_rate && clock > hdmi->max_tmds_char_rate) ||
+ 	    (info->max_tmds_clock && clock > info->max_tmds_clock * 1000)) {
+-		unsigned int min_frl_gbps, max_frl_gbps;
++		unsigned int min_frl_gbps, max_frl_gbps, pref_frl_gbps = 0;
+ 
+ 		if (!drm_connector_hdmi_frl_supported(connector) ||
+ 		    !hdmi_is_valid_frl_config(info->hdmi.max_frl_rate_per_lane,
+@@ -578,15 +579,26 @@ hdmi_clock_valid(const struct drm_connector *connector,
+ 		if (ret)
+ 			return MODE_CLOCK_HIGH;
+ 
++		if (funcs && funcs->frl_rate_valid) {
++			status = funcs->frl_rate_valid(connector, mode, min_frl_gbps,
++						       max_frl_gbps, &pref_frl_gbps);
++			if (status != MODE_OK)
++				return status;
++		}
++
++		/*
++		 * Clamp driver's preferred rate to the range that was offered:
++		 * anything below cannot carry the mode, anything above exceeds
++		 * what the source or the sink supports.
++		 */
+ 		if (frl_gbps_out)
+-			*frl_gbps_out = max_frl_gbps;
++			*frl_gbps_out = clamp(min_not_zero(pref_frl_gbps, max_frl_gbps),
++					      min_frl_gbps, max_frl_gbps);
+ 
+ 		return MODE_OK;
+ 	}
+ 
+ 	if (funcs && funcs->tmds_char_rate_valid) {
+-		enum drm_mode_status status;
+-
+ 		status = funcs->tmds_char_rate_valid(connector, mode, clock);
+ 		if (status != MODE_OK)
+ 			return status;
+diff --git a/include/drm/drm_connector.h b/include/drm/drm_connector.h
+index 045bde161f0f..822afbcb6477 100644
+--- a/include/drm/drm_connector.h
++++ b/include/drm/drm_connector.h
+@@ -1582,6 +1582,35 @@ struct drm_connector_hdmi_funcs {
+ 				const struct drm_display_mode *mode,
+ 				unsigned long long tmds_rate);
+ 
++	/**
++	 * @frl_rate_valid:
++	 *
++	 * This callback is invoked at atomic_check time to let the driver
++	 * apply additional constraints on top of the FRL rate range
++	 * already deemed valid for @mode by the Source and the Sink.
++	 *
++	 * @min_frl_rate and @max_frl_rate give the inclusive range of
++	 * supported FRL rates, in Gbps. The driver may optionally write a
++	 * preferred rate into @pref_frl_rate, which must fall within that
++	 * range; the core clamps it regardless, but drivers should not
++	 * rely on that. @pref_frl_rate is 0 on entry, and is left
++	 * untouched if the driver has no preference, in which case the
++	 * core defaults to @max_frl_rate.
++	 *
++	 * The @frl_rate_valid callback is optional.
++	 *
++	 * Returns:
++	 *
++	 * Either &drm_mode_status.MODE_OK or one of the failure reasons
++	 * in &enum drm_mode_status.
++	 */
++	enum drm_mode_status
++	(*frl_rate_valid)(const struct drm_connector *connector,
++			  const struct drm_display_mode *mode,
++			  unsigned int min_frl_rate,
++			  unsigned int max_frl_rate,
++			  unsigned int *pref_frl_rate);
++
+ 	/**
+ 	 * @read_edid:
+ 	 *

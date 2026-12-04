@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 17:51:44 +0000
+Subject: [PATCH 1/6] drm/tests: Port the FRL tests to the current connector
+ API
+
+Collabora's FRL branch (cristicc/hdmi-frl at 0bc93fd) moved the source FRL
+limits from struct drm_connector_hdmi into struct drm_connector_hdmi_funcs
+(supported_frl_rate_per_lane, supported_frl_lanes, supported_ffe_level),
+dropped the minimum limits, and dropped the source minimum from
+hdmi_frl_bandwidth_range_from_clock(), but some tests still used the old
+fields and no longer built.
+
+Port them to the current API: set the limits through the HDMI funcs, drop
+the checks on the removed minimum limits, and replace the invalid-window
+cases with ones the current code can reject (above the HDMI 2.1 limits, or
+lane/rate pairs the spec doesn't define).
+
+drm_test_connector_hdmi_init_frl_ffe_level_no_max expects registration to
+fail when the TxFFE callback is given without a maximum level, but the core
+only checked the opposite case. Reject both, as the test intends. The
+bridge connector only sets the callback with a maximum level, so no driver
+is affected.
+
+OpenNOW sandbox patch, not from Collabora.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W63qWysuhz49gLgeCxcAQF
+---
+ drivers/gpu/drm/drm_connector.c               |  2 +-
+ drivers/gpu/drm/tests/drm_connector_test.c    | 41 ++++++++-----------
+ drivers/gpu/drm/tests/drm_hdmi_frl_test.c     | 21 ++++------
+ .../drm/tests/drm_hdmi_state_helper_test.c    | 14 ++++---
+ 4 files changed, 34 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_connector.c b/drivers/gpu/drm/drm_connector.c
+index de0d6ac036cf..8dbacb6698da 100644
+--- a/drivers/gpu/drm/drm_connector.c
++++ b/drivers/gpu/drm/drm_connector.c
+@@ -645,7 +645,7 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
+ 	     !hdmi_funcs->frl_tx_start ||
+ 	     !hdmi_funcs->frl_tx_stop ||
+ 	     !hdmi_funcs->frl_fallback_tmds ||
+-	     (!hdmi_funcs->frl_set_ffe_level && hdmi_funcs->supported_ffe_level))) {
++	     (!hdmi_funcs->frl_set_ffe_level != !hdmi_funcs->supported_ffe_level))) {
+ 		drm_err(dev, "FRL callbacks missing for HDMI 2.1+\n");
+ 		return -EINVAL;
+ 	}
+diff --git a/drivers/gpu/drm/tests/drm_connector_test.c b/drivers/gpu/drm/tests/drm_connector_test.c
+index df126ee933df..b3ae85cc1321 100644
+--- a/drivers/gpu/drm/tests/drm_connector_test.c
++++ b/drivers/gpu/drm/tests/drm_connector_test.c
+@@ -1628,11 +1628,8 @@ static void drm_test_connector_hdmi_init_frl_valid(struct kunit *test)
+ 	KUNIT_EXPECT_EQ(test, ret, 0);
+ 	KUNIT_EXPECT_TRUE(test, drm_connector_hdmi_frl_supported(&priv->connector));
+ 
+-	KUNIT_EXPECT_EQ(test, hdmi->min_frl_rate_per_lane,
+-			HDMI_2_1_FRL_LANE_RATE_MIN_GBPS);
+ 	KUNIT_EXPECT_EQ(test, hdmi->max_frl_rate_per_lane,
+ 			HDMI_2_1_FRL_LANE_RATE_MAX_GBPS);
+-	KUNIT_EXPECT_EQ(test, hdmi->min_frl_lanes, HDMI_2_1_FRL_LANE_COUNT_MIN);
+ 	KUNIT_EXPECT_EQ(test, hdmi->max_frl_lanes, HDMI_2_1_FRL_LANE_COUNT_MAX);
+ }
+ 
+@@ -1744,20 +1741,17 @@ static void drm_test_connector_hdmi_init_frl_limits_override(struct kunit *test)
+ 	struct drm_connector_hdmi *hdmi = &priv->connector.hdmi;
+ 	int ret;
+ 
+-	hdmi->min_frl_rate_per_lane = 6;
+-	hdmi->min_frl_lanes = 4;
+-	hdmi->max_frl_rate_per_lane = 10;
+-	hdmi->max_frl_lanes = 4;
++	priv->hdmi_funcs = dummy_hdmi_funcs_frl;
++	priv->hdmi_funcs.supported_frl_rate_per_lane = 10;
++	priv->hdmi_funcs.supported_frl_lanes = 4;
+ 
+ 	ret = drmm_connector_hdmi_init(&priv->drm, &priv->connector,
+ 				       &dummy_funcs,
+-				       &dummy_hdmi_funcs_frl,
++				       &priv->hdmi_funcs,
+ 				       DRM_MODE_CONNECTOR_HDMIA,
+ 				       &priv->ddc);
+ 	KUNIT_EXPECT_EQ(test, ret, 0);
+ 
+-	KUNIT_EXPECT_EQ(test, hdmi->min_frl_rate_per_lane, 6);
+-	KUNIT_EXPECT_EQ(test, hdmi->min_frl_lanes, 4);
+ 	KUNIT_EXPECT_EQ(test, hdmi->max_frl_rate_per_lane, 10);
+ 	KUNIT_EXPECT_EQ(test, hdmi->max_frl_lanes, 4);
+ }
+@@ -1768,8 +1762,6 @@ static void drm_test_connector_hdmi_init_frl_limits_override(struct kunit *test)
+  */
+ struct drm_connector_hdmi_init_frl_limits_case {
+ 	const char *desc;
+-	u8 min_rate_per_lane;
+-	u8 min_lanes;
+ 	u8 max_rate_per_lane;
+ 	u8 max_lanes;
+ };
+@@ -1778,17 +1770,15 @@ static void drm_test_connector_hdmi_init_frl_limits_invalid(struct kunit *test)
+ {
+ 	const struct drm_connector_hdmi_init_frl_limits_case *params = test->param_value;
+ 	struct drm_connector_init_priv *priv = test->priv;
+-	struct drm_connector_hdmi *hdmi = &priv->connector.hdmi;
+ 	int ret;
+ 
+-	hdmi->min_frl_rate_per_lane = params->min_rate_per_lane;
+-	hdmi->min_frl_lanes = params->min_lanes;
+-	hdmi->max_frl_rate_per_lane = params->max_rate_per_lane;
+-	hdmi->max_frl_lanes = params->max_lanes;
++	priv->hdmi_funcs = dummy_hdmi_funcs_frl;
++	priv->hdmi_funcs.supported_frl_rate_per_lane = params->max_rate_per_lane;
++	priv->hdmi_funcs.supported_frl_lanes = params->max_lanes;
+ 
+ 	ret = drmm_connector_hdmi_init(&priv->drm, &priv->connector,
+ 				       &dummy_funcs,
+-				       &dummy_hdmi_funcs_frl,
++				       &priv->hdmi_funcs,
+ 				       DRM_MODE_CONNECTOR_HDMIA,
+ 				       &priv->ddc);
+ 	KUNIT_EXPECT_LT(test, ret, 0);
+@@ -1796,10 +1786,10 @@ static void drm_test_connector_hdmi_init_frl_limits_invalid(struct kunit *test)
+ 
+ static const struct drm_connector_hdmi_init_frl_limits_case
+ drm_connector_hdmi_init_frl_limits_invalid_tests[] = {
+-	{ "rate-max-below-min",	12, 4, 6, 4 },
+-	{ "lanes-max-below-min", 6, 4, 6, 3 },
+-	{ "min-config-invalid",	 3, 4, 12, 4 },
+-	{ "max-config-invalid",	 3, 3, 3, 4 },
++	{ "rate-above-spec",	16, 4 },
++	{ "lanes-above-spec",	12, 5 },
++	{ "config-invalid-3x4",	 3, 4 },
++	{ "config-invalid-8x3",	 8, 3 },
+ };
+ 
+ static void
+@@ -1825,7 +1815,7 @@ static void drm_test_connector_hdmi_init_frl_ffe_level_valid(struct kunit *test)
+ 
+ 	priv->hdmi_funcs = dummy_hdmi_funcs_frl;
+ 	priv->hdmi_funcs.frl_set_ffe_level = accept_frl_set_ffe_level;
+-	priv->connector.hdmi.max_ffe_level = 3;
++	priv->hdmi_funcs.supported_ffe_level = 3;
+ 
+ 	ret = drmm_connector_hdmi_init(&priv->drm, &priv->connector,
+ 				       &dummy_funcs,
+@@ -1845,11 +1835,12 @@ static void drm_test_connector_hdmi_init_frl_ffe_level_no_callback(struct kunit
+ 	struct drm_connector_init_priv *priv = test->priv;
+ 	int ret;
+ 
+-	priv->connector.hdmi.max_ffe_level = 3;
++	priv->hdmi_funcs = dummy_hdmi_funcs_frl;
++	priv->hdmi_funcs.supported_ffe_level = 3;
+ 
+ 	ret = drmm_connector_hdmi_init(&priv->drm, &priv->connector,
+ 				       &dummy_funcs,
+-				       &dummy_hdmi_funcs_frl,
++				       &priv->hdmi_funcs,
+ 				       DRM_MODE_CONNECTOR_HDMIA,
+ 				       &priv->ddc);
+ 	KUNIT_EXPECT_LT(test, ret, 0);
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_frl_test.c b/drivers/gpu/drm/tests/drm_hdmi_frl_test.c
+index 40113985e367..eb2814579af6 100644
+--- a/drivers/gpu/drm/tests/drm_hdmi_frl_test.c
++++ b/drivers/gpu/drm/tests/drm_hdmi_frl_test.c
+@@ -135,7 +135,6 @@ KUNIT_ARRAY_PARAM(hdmi_frl_bandwidth_invalid, hdmi_frl_bandwidth_invalid_tests,
+ struct hdmi_frl_range_case {
+ 	const char *desc;
+ 	unsigned long long clock;
+-	unsigned int source_min_gbps;
+ 	unsigned int source_max_gbps;
+ 	unsigned int sink_max_gbps;
+ 	int expected_ret;
+@@ -156,7 +155,6 @@ static void hdmi_test_frl_bandwidth_range_from_clock(struct kunit *test)
+ 	int ret;
+ 
+ 	ret = hdmi_frl_bandwidth_range_from_clock(params->clock,
+-						  params->source_min_gbps,
+ 						  params->source_max_gbps,
+ 						  params->sink_max_gbps,
+ 						  &min_gbps, &max_gbps);
+@@ -176,16 +174,15 @@ static void hdmi_test_frl_bandwidth_range_from_clock(struct kunit *test)
+  * those is 16.038 Gbps and 24.057 Gbps respectively.
+  */
+ static const struct hdmi_frl_range_case hdmi_frl_range_tests[] = {
+-	{ "4k60-8bpc",		594000000,  9, 48, 48, 0, 18, 48 },
+-	{ "4k60-12bpc",		891000000,  9, 48, 48, 0, 32, 48 },
+-	{ "sink-capped",	594000000,  9, 48, 24, 0, 18, 24 },
+-	{ "source-capped",	594000000,  9, 24, 48, 0, 18, 24 },
+-	{ "source-min-raised",	594000000, 24, 48, 48, 0, 24, 48 },
+-	{ "exact-fit",		666666666,  9, 48, 48, 0, 18, 48 },
+-	{ "just-above-fit",	666666667,  9, 48, 48, 0, 24, 48 },
+-	{ "window-empty",	594000000, 64, 96, 48, -EINVAL },
+-	{ "mode-too-demanding",	891000000,  9, 24, 24, -EINVAL },
+-	{ "beyond-max-config",	4000000000, 9, 96, 96, -EINVAL },
++	{ "4k60-8bpc",		594000000,  48, 48, 0, 18, 48 },
++	{ "4k60-12bpc",		891000000,  48, 48, 0, 32, 48 },
++	{ "sink-capped",	594000000,  48, 24, 0, 18, 24 },
++	{ "source-capped",	594000000,  24, 48, 0, 18, 24 },
++	{ "exact-fit",		666666666,  48, 48, 0, 18, 48 },
++	{ "just-above-fit",	666666667,  48, 48, 0, 24, 48 },
++	{ "window-empty",	594000000,   6, 48, -EINVAL },
++	{ "mode-too-demanding",	891000000,  24, 24, -EINVAL },
++	{ "beyond-max-config",	4000000000, 96, 96, -EINVAL },
+ };
+ 
+ static void hdmi_frl_range_desc(const struct hdmi_frl_range_case *t, char *desc)
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+index 82af20bc67c8..9133520d2193 100644
+--- a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
++++ b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+@@ -624,14 +624,16 @@ __connector_hdmi_init(struct kunit *test,
+ 		ddc = &priv->ddc;
+ 	}
+ 
++	priv->hdmi_funcs = *hdmi_funcs;
++
++	/*
++	 * The source FRL limits now come from the HDMI funcs; the core no
++	 * longer has a lower bound, so the min_* fields are not used.
++	 */
+ 	if (frl_limits) {
+-		conn->hdmi.min_frl_rate_per_lane = frl_limits->min_rate_per_lane;
+-		conn->hdmi.min_frl_lanes = frl_limits->min_lanes;
+-		conn->hdmi.max_frl_rate_per_lane = frl_limits->max_rate_per_lane;
+-		conn->hdmi.max_frl_lanes = frl_limits->max_lanes;
++		priv->hdmi_funcs.supported_frl_rate_per_lane = frl_limits->max_rate_per_lane;
++		priv->hdmi_funcs.supported_frl_lanes = frl_limits->max_lanes;
+ 	}
+-
+-	priv->hdmi_funcs = *hdmi_funcs;
+ 	ret = drmm_connector_hdmi_init(drm, conn,
+ 				       &dummy_connector_funcs,
+ 				       &priv->hdmi_funcs,

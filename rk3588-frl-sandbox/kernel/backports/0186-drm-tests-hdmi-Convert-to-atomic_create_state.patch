@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:14:00 +0100
+Subject: [PATCH 186/260] drm/tests: hdmi: Convert to atomic_create_state
+
+The test HDMI connector reset implementation creates a pristine
+state and initializes the HDMI state. It does not perform any
+hardware reset.
+
+Since this is equivalent to what atomic_create_state expects, convert
+the reset function to an atomic_create_state hook that returns the
+initialized state.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-30-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 4350f8799cfafe4df1f6e046b688a4ad9a7e5540)
+---
+ .../gpu/drm/tests/drm_hdmi_state_helper_test.c   | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+index 9953f5e661ce..336bb644cb7c 100644
+--- a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
++++ b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+@@ -199,18 +199,26 @@ static const struct drm_connector_helper_funcs dummy_connector_helper_funcs = {
+ 	.mode_valid	= drm_hdmi_connector_mode_valid,
+ };
+ 
+-static void dummy_hdmi_connector_reset(struct drm_connector *connector)
++static struct drm_connector_state *
++dummy_hdmi_connector_create_state(struct drm_connector *connector)
+ {
+-	drm_atomic_helper_connector_reset(connector);
+-	__drm_atomic_helper_connector_hdmi_state_init(connector->state,
++	struct drm_connector_state *connector_state;
++
++	connector_state = drm_atomic_helper_connector_create_state(connector);
++	if (IS_ERR(connector_state))
++		return connector_state;
++
++	__drm_atomic_helper_connector_hdmi_state_init(connector_state,
+ 						      connector);
++
++	return connector_state;
+ }
+ 
+ static const struct drm_connector_funcs dummy_connector_funcs = {
++	.atomic_create_state	= dummy_hdmi_connector_create_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+ 	.fill_modes		= drm_helper_probe_single_connector_modes,
+-	.reset			= dummy_hdmi_connector_reset,
+ };
+ 
+ static void test_encoder_atomic_enable(struct drm_encoder *encoder,

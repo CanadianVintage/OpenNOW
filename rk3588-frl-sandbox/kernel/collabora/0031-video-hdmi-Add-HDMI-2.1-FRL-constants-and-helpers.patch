@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Date: Tue, 11 Aug 2026 01:02:46 +0300
+Subject: [PATCH 31/56] video/hdmi: Add HDMI 2.1+ FRL constants and helpers
+
+Define HDMI 2.1 & 2.2 FRL specific rate limits: min/max lane rate in
+Gbps and min/max lane count.
+
+Note that the rate and lane count constants only represent the boundary
+values; not every combination in between is valid.  The HDMI 2.1+ spec
+defines a fixed set of supported pairs:
+
+  Lane Rate | # Lanes
+  ----------|--------
+     3 Gbps |    3
+     6 Gbps |    3
+     6 Gbps |    4
+     8 Gbps |    4
+    10 Gbps |    4
+    12 Gbps |    4
+    16 Gbps |    4
+    20 Gbps |    4
+    24 Gbps |    4
+
+Add hdmi_is_valid_frl_config() helper so callers can validate a given
+rate/lane combination against this enumerated set, as well as
+hdmi_frl_config_from_bandwidth() to decompose a precomputed total FRL
+bandwidth (rate_per_lane * lanes) back into its per-lane rate and lane
+count components.  Both helpers share a single static table enumerating
+the valid pairs, so the two stay in sync if the spec table is ever
+revised.
+
+Provide hdmi_frl_bandwidth_range_from_clock() to compute, from a mode's
+pixel clock and the source/sink FRL limits, the range of valid FRL
+configs able to carry that mode.  It derives the required bit rate
+assuming 16b/18b encoding over three TMDS channels (link-layer overhead
+not included), then uses the same table to find the lowest sufficient
+and highest allowed configurations.
+
+Signed-off-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+(cherry picked from commit 81cf56d3c6107de5ac08b59a8bbfbaa08b2b0713)
+---
+ drivers/video/hdmi.c | 135 +++++++++++++++++++++++++++++++++++++++++++
+ include/linux/hdmi.h |  59 +++++++++++++++++++
+ 2 files changed, 194 insertions(+)
+
+diff --git a/drivers/video/hdmi.c b/drivers/video/hdmi.c
+index caeb920664cc..32e3ebdd938b 100644
+--- a/drivers/video/hdmi.c
++++ b/drivers/video/hdmi.c
+@@ -32,6 +32,141 @@
+ 
+ #define hdmi_log(fmt, ...) dev_printk(level, dev, fmt, ##__VA_ARGS__)
+ 
++/*
++ * Valid HDMI 2.1+ FRL configurations, ordered by increasing total bandwidth
++ * (rate_per_lane * lanes). hdmi_frl_bandwidth_from_clock() relies on this
++ * ordering to return the minimum sufficient bandwidth.
++ */
++static const struct hdmi_frl_config {
++	u8 rate_per_lane;
++	u8 lanes;
++} hdmi_frl_configs[] = {
++	{  3, 3 },
++	{  6, 3 },
++	{  6, 4 },
++	{  8, 4 },
++	{ 10, 4 },
++	{ 12, 4 },
++	{ 16, 4 },
++	{ 20, 4 },
++	{ 24, 4 },
++};
++
++/**
++ * hdmi_is_valid_frl_config() - Check if the FRL lane rate/count combination
++ *                              is valid per the HDMI 2.1+ spec
++ * @rate_per_lane: Per-lane rate, in Gbps
++ * @lanes: Number of FRL lanes
++ *
++ * Returns: true if the rate_per_lane/lanes pair is a valid HDMI 2.1+ FRL
++ * configuration, false otherwise.
++ */
++bool hdmi_is_valid_frl_config(u8 rate_per_lane, u8 lanes)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(hdmi_frl_configs); i++) {
++		if (hdmi_frl_configs[i].rate_per_lane == rate_per_lane &&
++		    hdmi_frl_configs[i].lanes == lanes)
++			return true;
++	}
++
++	return false;
++}
++EXPORT_SYMBOL(hdmi_is_valid_frl_config);
++
++/**
++ * hdmi_frl_config_from_bandwidth() - Decompose an FRL total bandwidth into
++ *                                    its per-lane rate/lane-count components
++ * @frl_rate: Total FRL bandwidth, in Gbps (rate_per_lane * lanes)
++ * @rate_per_lane: Per-lane rate, in Gbps (output)
++ * @lanes: Number of FRL lanes (output)
++ *
++ * Reverses the rate_per_lane*lanes computation for one of the valid HDMI 2.1+
++ * FRL configurations. Since only a few rate_per_lane/lanes combinations are
++ * valid per the HDMI 2.1+ spec, and their products are pairwise distinct,
++ * @frl_rate unambiguously identifies the source pair.
++ *
++ * Returns: 0 on success, or -EINVAL if @frl_rate does not correspond to
++ * a valid HDMI 2.1 FRL+ configuration.
++ */
++int hdmi_frl_config_from_bandwidth(u32 frl_rate, u8 *rate_per_lane, u8 *lanes)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(hdmi_frl_configs); i++) {
++		if (frl_rate == hdmi_frl_configs[i].rate_per_lane * hdmi_frl_configs[i].lanes) {
++			*rate_per_lane = hdmi_frl_configs[i].rate_per_lane;
++			*lanes = hdmi_frl_configs[i].lanes;
++			return 0;
++		}
++	}
++
++	return -EINVAL;
++}
++EXPORT_SYMBOL(hdmi_frl_config_from_bandwidth);
++
++/**
++ * hdmi_frl_bandwidth_range_from_clock() - Find the range of FRL bandwidths
++ *                                         that can carry a mode
++ * @clock: Mode pixel clock, in Hz
++ * @source_max_gbps: Maximum FRL bandwidth the source can drive, in Gbps
++ * @sink_max_gbps: Maximum FRL bandwidth the sink can accept, in Gbps
++ * @min_gbps: Minimum sufficient FRL bandwidth, in Gbps (output)
++ * @max_gbps: Maximum usable FRL bandwidth, in Gbps (output)
++ *
++ * Computes the FRL bandwidth required to carry a mode with the given pixel
++ * clock, assuming 16b/18b encoding over three TMDS channels:
++ *
++ *   rate (bps) = clock (Hz) * 3 (channels) * 8 (bits) * 18 / 16
++ *
++ * and returns the range of valid HDMI 2.1+ FRL configurations that can carry
++ * it within the source and sink capability window.
++ *
++ * @min_gbps is the lowest configuration sufficient for the mode; @max_gbps
++ * is the highest configuration permitted by the capabilities, independent of
++ * the mode. Both are valid FRL total bandwidths, and @min_gbps <= @max_gbps.
++ *
++ * Note that this does not account for FRL link layer overhead beyond the
++ * 16b/18b encoding expansion.
++ *
++ * Returns: 0 on success, or -EINVAL if the capability window is empty or no
++ * valid FRL configuration can carry the mode within it.
++ */
++int hdmi_frl_bandwidth_range_from_clock(unsigned long long clock,
++					unsigned int source_max_gbps,
++					unsigned int sink_max_gbps,
++					unsigned int *min_gbps,
++					unsigned int *max_gbps)
++{
++	unsigned long long mode_frl_bps = clock * 27;
++	unsigned int cap_max_gbps = min(source_max_gbps, sink_max_gbps);
++	unsigned int found_min = 0, found_max = 0;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(hdmi_frl_configs); i++) {
++		unsigned int gbps = hdmi_frl_configs[i].rate_per_lane *
++				    hdmi_frl_configs[i].lanes;
++
++		if (gbps > cap_max_gbps)
++			break;
++
++		found_max = gbps;
++
++		if (!found_min && mode_frl_bps <= gbps * 1000000000ULL)
++			found_min = gbps;
++	}
++
++	if (!found_min)
++		return -EINVAL;
++
++	*min_gbps = found_min;
++	*max_gbps = found_max;
++
++	return 0;
++}
++EXPORT_SYMBOL(hdmi_frl_bandwidth_range_from_clock);
++
+ static u8 hdmi_infoframe_checksum(const u8 *ptr, size_t size)
+ {
+ 	u8 csum = 0;
+diff --git a/include/linux/hdmi.h b/include/linux/hdmi.h
+index 4401798261fa..52184cd08ea8 100644
+--- a/include/linux/hdmi.h
++++ b/include/linux/hdmi.h
+@@ -68,6 +68,65 @@ enum hdmi_infoframe_type {
+ #define HDMI_1_3_TMDS_CHAR_RATE_MAX_HZ    340000000
+ #define HDMI_2_0_TMDS_CHAR_RATE_MAX_HZ    600000000
+ 
++/* HDMI spec min/max FRL lane rates, in Gbps */
++#define HDMI_2_1_FRL_LANE_RATE_MIN_GBPS		  3
++#define HDMI_2_1_FRL_LANE_RATE_MAX_GBPS		 12
++#define HDMI_2_2_FRL_LANE_RATE_MAX_GBPS		 24
++/* HDMI spec min/max FRL lane counts */
++#define HDMI_2_1_FRL_LANE_COUNT_MIN		  3
++#define HDMI_2_1_FRL_LANE_COUNT_MAX		  4
++/* HDMI spec max TxFFE level */
++#define HDMI_2_1_FRL_FFE_LEVEL_MIN		  0
++#define HDMI_2_1_FRL_FFE_LEVEL_MAX		  3
++
++/**
++ * hdmi_frl_get_max_lane_rate_gbps - Get the maximum FRL per-lane rate
++ *                                   for a given HDMI version
++ * @ver: HDMI specification version
++ *
++ * Returns the maximum Fixed Rate Link (FRL) per-lane data rate, in Gbps,
++ * supported by the given HDMI specification version.
++ *
++ * Return: Maximum FRL lane rate in Gbps for @ver, or 0 if @ver does not
++ * support FRL (i.e. is older than HDMI_VERSION_2_1).
++ */
++static inline u8 hdmi_frl_get_max_lane_rate_gbps(enum hdmi_version ver)
++{
++	if (ver >= HDMI_VERSION_2_2)
++		return HDMI_2_2_FRL_LANE_RATE_MAX_GBPS;
++	else if (ver == HDMI_VERSION_2_1)
++		return HDMI_2_1_FRL_LANE_RATE_MAX_GBPS;
++
++	return 0;
++}
++
++/**
++ * hdmi_frl_get_max_lane_count - Get the maximum number of FRL lanes for
++ *                               a given HDMI version
++ * @ver: HDMI specification version (enum hdmi_version)
++ *
++ * Returns the maximum number of Fixed Rate Link (FRL) lanes supported by
++ * the given HDMI specification version.
++ *
++ * Return: Maximum FRL lane count for @ver, or 0 if @ver does not support
++ * FRL (i.e. is older than HDMI_VERSION_2_1).
++ */
++static inline u8 hdmi_frl_get_max_lane_count(enum hdmi_version ver)
++{
++	if (ver >= HDMI_VERSION_2_1)
++		return HDMI_2_1_FRL_LANE_COUNT_MAX;
++
++	return 0;
++}
++
++bool hdmi_is_valid_frl_config(u8 rate_per_lane, u8 lanes);
++int hdmi_frl_config_from_bandwidth(u32 frl_rate, u8 *rate_per_lane, u8 *lanes);
++int hdmi_frl_bandwidth_range_from_clock(unsigned long long clock,
++					unsigned int source_max_gbps,
++					unsigned int sink_max_gbps,
++					unsigned int *min_gbps,
++					unsigned int *max_gbps);
++
+ #define HDMI_IEEE_OUI 0x000c03
+ #define HDMI_FORUM_IEEE_OUI 0xc45dd8
+ #define HDMI_INFOFRAME_HEADER_SIZE  4

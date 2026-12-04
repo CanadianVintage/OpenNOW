@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan Zhang <ryan.zhang@oss.nxp.com>
+Date: Wed, 23 Sep 2026 18:24:48 +0800
+Subject: [PATCH 056/260] drm/panthor: dummy read to discard the stale first
+ GPU_TIMESTAMP read
+
+The first read of GPU_TIMESTAMP after the GPU has been idle can return a
+value that lags the real counter, while a read issued immediately after is
+accurate.
+
+Userspace correlates this timestamp with the host clock, so a stale value
+shows up as skew between the device and host time domains and makes
+dEQP-VK.pipeline.monolithic.timestamp.calibrated.calibration_test fail
+whenever a query happens to hit a large first-read error.
+
+Signed-off-by: Ryan Zhang <ryan.zhang@oss.nxp.com>
+Reviewed-by: Liviu Dudau <liviu.dudau@arm.com>
+Signed-off-by: Liviu Dudau <liviu.dudau@arm.com>
+Link: https://patch.msgid.link/20260923102448.2279852-1-ryan.zhang@oss.nxp.com
+(cherry picked from commit 650385a0fd0ea6475a17d39a20ec90470c7a4c67)
+---
+ drivers/gpu/drm/panthor/panthor_gpu.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/gpu/drm/panthor/panthor_gpu.c b/drivers/gpu/drm/panthor/panthor_gpu.c
+index a383b04f101e..b8df5663f04e 100644
+--- a/drivers/gpu/drm/panthor/panthor_gpu.c
++++ b/drivers/gpu/drm/panthor/panthor_gpu.c
+@@ -2,6 +2,7 @@
+ /* Copyright 2018 Marty E. Plummer <hanetzer@startmail.com> */
+ /* Copyright 2019 Linaro, Ltd., Rob Herring <robh@kernel.org> */
+ /* Copyright 2019 Collabora ltd. */
++/* Copyright 2026 NXP */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bitmap.h>
+@@ -470,6 +471,9 @@ void panthor_gpu_resume(struct panthor_device *ptdev)
+ 
+ u64 panthor_gpu_get_timestamp(struct panthor_device *ptdev)
+ {
++	/* Dummy read to avoid stale values. */
++	gpu_read64_counter(ptdev->gpu->iomem, GPU_TIMESTAMP);
++
+ 	return gpu_read64_counter(ptdev->gpu->iomem, GPU_TIMESTAMP);
+ }
+ 

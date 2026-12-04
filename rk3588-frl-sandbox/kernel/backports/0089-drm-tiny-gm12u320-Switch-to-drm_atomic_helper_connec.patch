@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Thu, 22 Oct 2026 14:31:34 +0200
+Subject: [PATCH 089/260] drm/tiny: gm12u320: Switch to
+ drm_atomic_helper_connector_create_state
+
+The tiny: gm12u320 connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://lore.kernel.org/r/20261022-drm-no-more-connector-reset-v2-35-0b7e4e85b1e8@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 379d9ab55e5d0453ab744892981f122f8e5614fc)
+---
+ drivers/gpu/drm/tiny/gm12u320.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/tiny/gm12u320.c b/drivers/gpu/drm/tiny/gm12u320.c
+index ddc19cd3e03c..5c4004346ff8 100644
+--- a/drivers/gpu/drm/tiny/gm12u320.c
++++ b/drivers/gpu/drm/tiny/gm12u320.c
+@@ -547,7 +547,7 @@ static const struct drm_connector_helper_funcs gm12u320_conn_helper_funcs = {
+ static const struct drm_connector_funcs gm12u320_conn_funcs = {
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = drm_connector_cleanup,
+-	.reset = drm_atomic_helper_connector_reset,
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };

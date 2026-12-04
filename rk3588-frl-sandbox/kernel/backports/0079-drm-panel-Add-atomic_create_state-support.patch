@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Thu, 22 Oct 2026 14:31:03 +0200
+Subject: [PATCH 079/260] drm/panel: Add atomic_create_state support
+
+The panel bridge attach hook calls the connector's reset function to
+initialize the connector state when the device is already registered.
+
+Now that connectors are being migrated from the reset hook to
+atomic_create_state, prefer it over reset and fall back to the reset
+hook if atomic_create_state is not implemented.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://lore.kernel.org/r/20261022-drm-no-more-connector-reset-v2-4-0b7e4e85b1e8@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit a8684a05336c1115172bd5fce9a942d830e11d13)
+---
+ drivers/gpu/drm/drm_panel.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/drm_panel.c b/drivers/gpu/drm/drm_panel.c
+index c00529bfb706..313053c123d1 100644
+--- a/drivers/gpu/drm/drm_panel.c
++++ b/drivers/gpu/drm/drm_panel.c
+@@ -104,8 +104,20 @@ static int panel_bridge_attach(struct drm_bridge *bridge,
+ 	drm_connector_attach_encoder(connector, encoder);
+ 
+ 	if (bridge->dev->registered) {
+-		if (connector->funcs->reset)
++		if (connector->funcs->atomic_create_state) {
++			struct drm_connector_state *conn_state;
++
++			conn_state = connector->funcs->atomic_create_state(connector);
++			if (IS_ERR(conn_state)) {
++				drm_connector_cleanup(connector);
++				return PTR_ERR(conn_state);
++			}
++
++			connector->state = conn_state;
++		} else if (connector->funcs->reset) {
+ 			connector->funcs->reset(connector);
++		}
++
+ 		drm_connector_register(connector);
+ 	}
+ 

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:55 +0100
+Subject: [PATCH 181/260] drm/xen: Switch to
+ drm_atomic_helper_connector_create_state
+
+The xen connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-25-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 9d9a8a70de1efb60da90ac16ee22311c784a0fa2)
+---
+ drivers/gpu/drm/xen/xen_drm_front_conn.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/xen/xen_drm_front_conn.c b/drivers/gpu/drm/xen/xen_drm_front_conn.c
+index a1ba6d3d0568..8ceac0947be2 100644
+--- a/drivers/gpu/drm/xen/xen_drm_front_conn.c
++++ b/drivers/gpu/drm/xen/xen_drm_front_conn.c
+@@ -94,7 +94,7 @@ static const struct drm_connector_helper_funcs connector_helper_funcs = {
+ static const struct drm_connector_funcs connector_funcs = {
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = drm_connector_cleanup,
+-	.reset = drm_atomic_helper_connector_reset,
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };

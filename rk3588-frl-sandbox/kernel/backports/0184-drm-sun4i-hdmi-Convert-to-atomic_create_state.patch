@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:58 +0100
+Subject: [PATCH 184/260] drm/sun4i: hdmi: Convert to atomic_create_state
+
+The sun4i HDMI connector reset implementation creates a pristine
+state and initializes the HDMI state. It does not perform any
+hardware reset.
+
+Since this is equivalent to what atomic_create_state expects, convert
+the reset function to an atomic_create_state hook that returns the
+initialized state.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-28-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit a781803b80a60baeefe18c9a4ad9b6be4b394405)
+---
+ drivers/gpu/drm/sun4i/sun4i_hdmi_enc.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/sun4i/sun4i_hdmi_enc.c b/drivers/gpu/drm/sun4i/sun4i_hdmi_enc.c
+index f73357671875..83bd273560a8 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_hdmi_enc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_hdmi_enc.c
+@@ -290,18 +290,26 @@ sun4i_hdmi_connector_detect(struct drm_connector *connector, bool force)
+ 	return connector_status_connected;
+ }
+ 
+-static void sun4i_hdmi_connector_reset(struct drm_connector *connector)
++static struct drm_connector_state *
++sun4i_hdmi_connector_create_state(struct drm_connector *connector)
+ {
+-	drm_atomic_helper_connector_reset(connector);
+-	__drm_atomic_helper_connector_hdmi_state_init(connector->state,
++	struct drm_connector_state *connector_state;
++
++	connector_state = drm_atomic_helper_connector_create_state(connector);
++	if (IS_ERR(connector_state))
++		return connector_state;
++
++	__drm_atomic_helper_connector_hdmi_state_init(connector_state,
+ 						      connector);
++
++	return connector_state;
+ }
+ 
+ static const struct drm_connector_funcs sun4i_hdmi_connector_funcs = {
+ 	.debugfs_init		= drm_hdmi_connector_debugfs_init,
+ 	.detect			= sun4i_hdmi_connector_detect,
+ 	.fill_modes		= drm_helper_probe_single_connector_modes,
+-	.reset			= sun4i_hdmi_connector_reset,
++	.atomic_create_state	= sun4i_hdmi_connector_create_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ };

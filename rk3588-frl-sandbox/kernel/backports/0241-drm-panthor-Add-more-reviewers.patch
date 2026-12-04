@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Liviu Dudau <liviu.dudau@arm.com>
+Date: Fri, 30 Oct 2026 14:48:05 +0000
+Subject: [PATCH 241/260] drm/panthor: Add more reviewers
+
+We now have more people that can do reviews and contribute patches
+to Panthor, so add their names to the list.
+
+Acked-by: Akash Goel <akash.goel@arm.com>
+Acked-by: Lukas Zapolskas <lukas.zapolskas@arm.com>
+Acked-by: Steven Price <steven.price@arm.com>
+Acked-by: Boris Brezillon <boris.brezillon@collabora.com>
+Acked-by: Karunika Choo <karunika.choo@arm.com>
+Acked-by: Chris Diamand <chris.diamand@arm.com>
+Signed-off-by: Liviu Dudau <liviu.dudau@arm.com>
+Link: https://patch.msgid.link/20261030144805.667158-1-liviu.dudau@arm.com
+(cherry picked from commit b40870ddb6c31633077c3c1cd63df2636f87fd35)
+---
+ MAINTAINERS | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 572553f33463..59354b3131a5 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -2396,6 +2396,10 @@ ARM MALI PANTHOR DRM DRIVER
+ M:	Boris Brezillon <boris.brezillon@collabora.com>
+ M:	Steven Price <steven.price@arm.com>
+ M:	Liviu Dudau <liviu.dudau@arm.com>
++R:	Akash Goel <akash.goel@arm.com>
++R:	Karunika Choo <karunika.choo@arm.com>
++R:	Lukas Zapolskas <lukas.zapolskas@arm.com>
++R:	Chris Diamand <chris.diamand@arm.com>
+ L:	dri-devel@lists.freedesktop.org
+ S:	Supported
+ T:	git https://gitlab.freedesktop.org/drm/misc/kernel.git

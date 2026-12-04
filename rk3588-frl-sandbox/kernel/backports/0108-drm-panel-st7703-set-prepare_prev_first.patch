@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marc-Olivier Champagne <marc-olivier.champagne@savoirfairelinux.com>
+Date: Wed, 7 Oct 2026 16:18:56 -0400
+Subject: [PATCH 108/260] drm/panel: st7703: set prepare_prev_first
+
+The DSI host must be enabled for the panel to be initialized in
+prepare(). Set the prepare_prev_first flag to guarantee this.
+
+Suggested-by: Hugo Villeneuve <hvilleneuve@dimonoff.com>
+Signed-off-by: Marc-Olivier Champagne <marc-olivier.champagne@savoirfairelinux.com>
+Reviewed-by: Neil Armstrong <neil.armstrong@linaro.org>
+Signed-off-by: Neil Armstrong <neil.armstrong@linaro.org>
+Link: https://patch.msgid.link/20261007201859.3709656-2-marc-olivier.champagne@savoirfairelinux.com
+(cherry picked from commit aa0f8d68fcef246d626a8edd8724e889a71c346e)
+---
+ drivers/gpu/drm/panel/panel-sitronix-st7703.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/gpu/drm/panel/panel-sitronix-st7703.c b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+index 7ed1a51fff68..297a5be575cc 100644
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+@@ -973,6 +973,8 @@ static int st7703_probe(struct mipi_dsi_device *dsi)
+ 	if (ret < 0)
+ 		return dev_err_probe(&dsi->dev, ret, "Failed to get orientation\n");
+ 
++	ctx->panel.prepare_prev_first = true;
++
+ 	ret = drm_panel_of_backlight(&ctx->panel);
+ 	if (ret)
+ 		return ret;

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aryan Sinha <sinha.aryan03@gmail.com>
+Date: Mon, 12 Oct 2026 20:51:11 +0530
+Subject: [PATCH 018/260] accel: ethosu: Fix kernel-doc for
+ ethosu_gem_cmdstream_create()
+
+The comment documents an exclusive_vm argument the function never had, and
+leaves out data. Swap the two so the list matches the signature.
+
+Signed-off-by: Aryan Sinha <sinha.aryan03@gmail.com>
+Link: https://patch.msgid.link/20261012152118.33548-1-sinha.aryan03@gmail.com
+Signed-off-by: Rob Herring (Arm) <robh@kernel.org>
+(cherry picked from commit 2313367894b1f0b9713622c96a36e4098c4bd549)
+---
+ drivers/accel/ethosu/ethosu_gem.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/accel/ethosu/ethosu_gem.c b/drivers/accel/ethosu/ethosu_gem.c
+index 9afe2549ec84..2b89f70f42c7 100644
+--- a/drivers/accel/ethosu/ethosu_gem.c
++++ b/drivers/accel/ethosu/ethosu_gem.c
+@@ -712,8 +712,8 @@ static int ethosu_gem_cmdstream_copy_and_validate(struct drm_device *ddev,
+  * ethosu_gem_cmdstream_create() - Create a GEM object and attach it to a handle.
+  * @file: DRM file.
+  * @ddev: DRM device.
+- * @exclusive_vm: Exclusive VM. Not NULL if the GEM object can't be shared.
+  * @size: Size of the GEM object to allocate.
++ * @data: User pointer to the command stream contents.
+  * @flags: Combination of drm_ethosu_bo_flags flags.
+  * @handle: Pointer holding the handle pointing to the new GEM object.
+  *

@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hung-Chun Tseng <alan.tseng.cs@gmail.com>
+Date: Wed, 2 Sep 2026 21:59:23 +0800
+Subject: [PATCH 224/260] dma-buf: fix stale return value documentation for
+ dma_buf_set_name()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The kernel-doc for dma_buf_set_name() still documents an -EBUSY return
+for the case where the dma-buf is already attached to devices:
+
+  Returns 0 on success. If the dma-buf buffer is already attached to
+  devices, return -EBUSY.
+
+That has not been true since commit e73c317efbf9 ("dma-buf: remove
+restriction of IOCTL:DMA_BUF_SET_NAME"), which dropped the
+dma_resv_lock() and the !list_empty(&dmabuf->attachments) check that
+produced -EBUSY. That commit updated the description paragraph above,
+but left the return value description behind.
+
+The only failure the function can report now comes from strndup_user(),
+propagated via PTR_ERR(); every other path returns 0. Document that
+instead, using a Return: section so kernel-doc picks it up.
+
+No functional change.
+
+Fixes: e73c317efbf9 ("dma-buf: remove restriction of IOCTL:DMA_BUF_SET_NAME")
+Signed-off-by: Hung-Chun Tseng <alan.tseng.cs@gmail.com>
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Christian König <christian.koenig@amd.com>
+Link: https://lore.kernel.org/r/20260902135923.3599022-1-alan.tseng.cs@gmail.com
+(cherry picked from commit cc5d6dbe488d11aec4dc39b3b5f0223b20ac8b3b)
+---
+ drivers/dma-buf/dma-buf.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/dma-buf/dma-buf.c b/drivers/dma-buf/dma-buf.c
+index 787e4016e4ae..5c6957f8839a 100644
+--- a/drivers/dma-buf/dma-buf.c
++++ b/drivers/dma-buf/dma-buf.c
+@@ -413,9 +413,8 @@ static __poll_t dma_buf_poll(struct file *file, poll_table *poll)
+  * @buf:    [in]     A piece of userspace memory that contains the name of
+  *                   the dma-buf.
+  *
+- * Returns 0 on success. If the dma-buf buffer is already attached to
+- * devices, return -EBUSY.
+- *
++ * Return: 0 on success, or a negative error code from strndup_user() on
++ * failure.
+  */
+ static long dma_buf_set_name(struct dma_buf *dmabuf, const char __user *buf)
+ {

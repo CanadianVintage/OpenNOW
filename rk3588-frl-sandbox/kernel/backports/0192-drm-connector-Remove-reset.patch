@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:14:07 +0100
+Subject: [PATCH 192/260] drm/connector: Remove reset
+
+All the drivers that used to implement the reset hook have been
+converted to use atomic_create_state instead.
+
+Remove the reset hook from drm_connector_funcs, and the code calling
+it in drm_mode_config_reset(), drmm_connector_hdmi_init() and
+panel_bridge_attach().
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-37-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 27cae3ef057401b89f0e419633357720e05bf8f4)
+---
+ drivers/gpu/drm/drm_connector.c   | 8 --------
+ drivers/gpu/drm/drm_mode_config.c | 4 +---
+ drivers/gpu/drm/drm_panel.c       | 2 --
+ include/drm/drm_connector.h       | 9 ---------
+ 4 files changed, 1 insertion(+), 22 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_connector.c b/drivers/gpu/drm/drm_connector.c
+index 628d41449ed3..0601b1a548c5 100644
+--- a/drivers/gpu/drm/drm_connector.c
++++ b/drivers/gpu/drm/drm_connector.c
+@@ -692,10 +692,6 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
+ 			return PTR_ERR(state);
+ 
+ 		connector->state = state;
+-	} else if (connector->funcs->reset) {
+-		connector->funcs->reset(connector);
+-		if (!connector->state)
+-			return -ENOMEM;
+ 	}
+ 
+ 	drm_connector_attach_max_bpc_property(connector, 8, hdmi_funcs->max_bpc);
+@@ -800,10 +796,6 @@ int drmm_connector_hdmi_ini2(struct drm_device *dev,
+ 			return PTR_ERR(state);
+ 
+ 		connector->state = state;
+-	} else if (connector->funcs->reset) {
+-		connector->funcs->reset(connector);
+-		if (!connector->state)
+-			return -ENOMEM;
+ 	}
+ 
+ 	drm_connector_attach_max_bpc_property(connector, 8, max_bpc);
+diff --git a/drivers/gpu/drm/drm_mode_config.c b/drivers/gpu/drm/drm_mode_config.c
+index 48a56f23dadb..c1e993a78702 100644
+--- a/drivers/gpu/drm/drm_mode_config.c
++++ b/drivers/gpu/drm/drm_mode_config.c
+@@ -315,9 +315,7 @@ void drm_mode_config_reset(struct drm_device *dev)
+ 
+ 	drm_connector_list_iter_begin(dev, &conn_iter);
+ 	drm_for_each_connector_iter(connector, &conn_iter) {
+-		if (connector->funcs->reset)
+-			connector->funcs->reset(connector);
+-		else if (connector->funcs->atomic_create_state)
++		if (connector->funcs->atomic_create_state)
+ 			drm_mode_config_connector_reset_with_create_state(connector);
+ 	}
+ 	drm_connector_list_iter_end(&conn_iter);
+diff --git a/drivers/gpu/drm/drm_panel.c b/drivers/gpu/drm/drm_panel.c
+index 8a97ffc8bd09..560ea57591bd 100644
+--- a/drivers/gpu/drm/drm_panel.c
++++ b/drivers/gpu/drm/drm_panel.c
+@@ -114,8 +114,6 @@ static int panel_bridge_attach(struct drm_bridge *bridge,
+ 			}
+ 
+ 			connector->state = conn_state;
+-		} else if (connector->funcs->reset) {
+-			connector->funcs->reset(connector);
+ 		}
+ 
+ 		drm_connector_register(connector);
+diff --git a/include/drm/drm_connector.h b/include/drm/drm_connector.h
+index a87cd13d0a45..f656ed8324d3 100644
+--- a/include/drm/drm_connector.h
++++ b/include/drm/drm_connector.h
+@@ -1658,15 +1658,6 @@ struct drm_connector_funcs {
+ 	 */
+ 	int (*dpms)(struct drm_connector *connector, int mode);
+ 
+-	/**
+-	 * @reset:
+-	 *
+-	 * Reset connector hardware and software state to off. This function isn't
+-	 * called by the core directly, only through drm_mode_config_reset().
+-	 * It's not a helper hook only for historical reasons.
+-	 */
+-	void (*reset)(struct drm_connector *connector);
+-
+ 	/**
+ 	 * @detect:
+ 	 *

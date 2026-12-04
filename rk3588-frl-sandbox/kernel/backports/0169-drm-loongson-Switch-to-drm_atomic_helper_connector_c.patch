@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:43 +0100
+Subject: [PATCH 169/260] drm/loongson: Switch to
+ drm_atomic_helper_connector_create_state
+
+The loongson connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-13-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit c00fa8adafb7b2d1700eb84befd4255848064cb7)
+---
+ drivers/gpu/drm/loongson/lsdc_output_7a1000.c | 2 +-
+ drivers/gpu/drm/loongson/lsdc_output_7a2000.c | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/loongson/lsdc_output_7a1000.c b/drivers/gpu/drm/loongson/lsdc_output_7a1000.c
+index 5c483baa3762..3d4562353578 100644
+--- a/drivers/gpu/drm/loongson/lsdc_output_7a1000.c
++++ b/drivers/gpu/drm/loongson/lsdc_output_7a1000.c
+@@ -95,7 +95,7 @@ static const struct drm_connector_funcs ls7a1000_dpi_connector_funcs = {
+ 	.detect = ls7a1000_dpi_connector_detect,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+ 	.destroy = drm_connector_cleanup,
+-	.reset = drm_atomic_helper_connector_reset,
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state
+ };
+diff --git a/drivers/gpu/drm/loongson/lsdc_output_7a2000.c b/drivers/gpu/drm/loongson/lsdc_output_7a2000.c
+index a9798b3dadee..e2255e6a0d32 100644
+--- a/drivers/gpu/drm/loongson/lsdc_output_7a2000.c
++++ b/drivers/gpu/drm/loongson/lsdc_output_7a2000.c
+@@ -203,7 +203,7 @@ static const struct drm_connector_funcs ls7a2000_hdmi_connector_funcs[2] = {
+ 		.detect = ls7a2000_hdmi0_vga_connector_detect,
+ 		.fill_modes = drm_helper_probe_single_connector_modes,
+ 		.destroy = drm_connector_cleanup,
+-		.reset = drm_atomic_helper_connector_reset,
++		.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 		.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 		.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 		.debugfs_init = ls7a2000_hdmi0_late_register,
+@@ -212,7 +212,7 @@ static const struct drm_connector_funcs ls7a2000_hdmi_connector_funcs[2] = {
+ 		.detect = ls7a2000_hdmi1_connector_detect,
+ 		.fill_modes = drm_helper_probe_single_connector_modes,
+ 		.destroy = drm_connector_cleanup,
+-		.reset = drm_atomic_helper_connector_reset,
++		.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 		.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 		.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 		.debugfs_init = ls7a2000_hdmi1_late_register,

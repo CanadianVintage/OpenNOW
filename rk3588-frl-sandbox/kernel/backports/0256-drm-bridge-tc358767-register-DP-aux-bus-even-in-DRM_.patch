@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexander Stein <alexander.stein@ew.tq-group.com>
+Date: Tue, 29 Sep 2026 15:07:00 +0200
+Subject: [PATCH 256/260] drm/bridge: tc358767: register DP aux bus even in
+ DRM_BRIDGE_ATTACH_NO_CONNECTOR case
+
+Even if DRM_BRIDGE_ATTACH_NO_CONNECTOR is set the DP aux bus has to be
+registered. Move the flags check after registration.
+
+Signed-off-by: Alexander Stein <alexander.stein@ew.tq-group.com>
+Reviewed-by: Luca Ceresoli <luca.ceresoli@bootlin.com>
+Link: https://patch.msgid.link/20260929130701.1029644-1-alexander.stein@ew.tq-group.com
+Signed-off-by: Luca Ceresoli <luca.ceresoli@bootlin.com>
+(cherry picked from commit d360c8eba0f174ae81d2a1343a7371bd7514429d)
+---
+ drivers/gpu/drm/bridge/tc358767.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/tc358767.c b/drivers/gpu/drm/bridge/tc358767.c
+index 109e6a8e2a60..f61c619fb305 100644
+--- a/drivers/gpu/drm/bridge/tc358767.c
++++ b/drivers/gpu/drm/bridge/tc358767.c
+@@ -1831,14 +1831,14 @@ static int tc_edp_bridge_attach(struct drm_bridge *bridge,
+ 			return ret;
+ 	}
+ 
+-	if (flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR)
+-		return 0;
+-
+ 	tc->aux.drm_dev = drm;
+ 	ret = drm_dp_aux_register(&tc->aux);
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR)
++		return 0;
++
+ 	/* Create DP/eDP connector */
+ 	drm_connector_helper_add(&tc->connector, &tc_connector_helper_funcs);
+ 	ret = drm_connector_init(drm, &tc->connector, &tc_connector_funcs, tc->bridge.type);

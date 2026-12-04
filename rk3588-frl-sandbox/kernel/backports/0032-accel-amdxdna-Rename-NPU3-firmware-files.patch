@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Zhang <yidong.zhang@amd.com>
+Date: Mon, 19 Oct 2026 09:47:28 -0700
+Subject: [PATCH 032/260] accel/amdxdna: Rename NPU3 firmware files
+
+The NPU3 firmware files will be released as npu.sbin and cert.sbin.
+Rename the current firmware names to match the firmware release names,
+and add MODULE_FIRMWARE() declarations for the new 17f2_10 npu.sbin and
+cert.sbin names.
+
+Signed-off-by: David Zhang <yidong.zhang@amd.com>
+Reviewed-by: Lizhi Hou <lizhi.hou@amd.com>
+Signed-off-by: Lizhi Hou <lizhi.hou@amd.com>
+Link: https://patch.msgid.link/20261019164746.827277-2-yidong.zhang@amd.com
+(cherry picked from commit b329f676f95182fa9ffcddc8733267ce3bd3d42f)
+---
+ drivers/accel/amdxdna/amdxdna_pci_drv.c | 2 ++
+ drivers/accel/amdxdna/npu3_regs.c       | 4 ++--
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/accel/amdxdna/amdxdna_pci_drv.c b/drivers/accel/amdxdna/amdxdna_pci_drv.c
+index 67a02d6b7f97..bfc8bedf6de1 100644
+--- a/drivers/accel/amdxdna/amdxdna_pci_drv.c
++++ b/drivers/accel/amdxdna/amdxdna_pci_drv.c
+@@ -29,6 +29,8 @@ MODULE_FIRMWARE("amdnpu/17f0_20/npu.sbin");
+ MODULE_FIRMWARE("amdnpu/1502_00/npu_7.sbin");
+ MODULE_FIRMWARE("amdnpu/17f0_10/npu_7.sbin");
+ MODULE_FIRMWARE("amdnpu/17f0_11/npu_7.sbin");
++MODULE_FIRMWARE("amdnpu/17f2_10/npu.sbin");
++MODULE_FIRMWARE("amdnpu/17f2_10/cert.sbin");
+ 
+ /*
+  * 0.0: Initial version
+diff --git a/drivers/accel/amdxdna/npu3_regs.c b/drivers/accel/amdxdna/npu3_regs.c
+index d76b2e99c308..8d287ef32fff 100644
+--- a/drivers/accel/amdxdna/npu3_regs.c
++++ b/drivers/accel/amdxdna/npu3_regs.c
+@@ -43,8 +43,8 @@ static const struct amdxdna_fw_feature_tbl npu3_fw_feature_table[] = {
+ };
+ 
+ static const struct amdxdna_dev_priv npu3_dev_priv = {
+-	.npufw_path             = "npu.dev.sbin",
+-	.certfw_path            = "cert.dev.sbin",
++	.npufw_path             = "npu.sbin",
++	.certfw_path            = "cert.sbin",
+ 	.mbox_bar		= NPU3_MBOX_BAR,
+ 	.mbox_rbuf_bar		= NPU3_MBOX_BUFFER_BAR,
+ 	.mbox_info_off		= NPU3_MBOX_INFO_OFF,

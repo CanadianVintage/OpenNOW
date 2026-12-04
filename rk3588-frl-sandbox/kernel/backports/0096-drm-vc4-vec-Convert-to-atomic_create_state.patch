@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Thu, 22 Oct 2026 14:31:50 +0200
+Subject: [PATCH 096/260] drm/vc4: vec: Convert to atomic_create_state
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The vc4 VEC connector reset implementation creates a pristine state
+and initializes the analog TV properties. It does not perform any
+hardware reset.
+
+Since this is equivalent to what atomic_create_state expects, convert
+the reset function to an atomic_create_state hook that returns the
+initialized state.
+
+Reviewed-by: Maíra Canal <mcanal@igalia.com>
+Link: https://lore.kernel.org/r/20261022-drm-no-more-connector-reset-v2-51-0b7e4e85b1e8@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 76000c76a4784e8bc4ea957dcebc93449f762bd7)
+---
+ drivers/gpu/drm/vc4/vc4_vec.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/vc4/vc4_vec.c b/drivers/gpu/drm/vc4/vc4_vec.c
+index 7ab77f97df31..d46c164c4393 100644
+--- a/drivers/gpu/drm/vc4/vc4_vec.c
++++ b/drivers/gpu/drm/vc4/vc4_vec.c
+@@ -377,10 +377,18 @@ vc4_vec_connector_detect(struct drm_connector *connector, bool force)
+ 	return connector_status_unknown;
+ }
+ 
+-static void vc4_vec_connector_reset(struct drm_connector *connector)
++static struct drm_connector_state *
++vc4_vec_connector_create_state(struct drm_connector *connector)
+ {
+-	drm_atomic_helper_connector_reset(connector);
+-	drm_atomic_helper_connector_tv_state_init(connector->state, connector);
++	struct drm_connector_state *connector_state;
++
++	connector_state = drm_atomic_helper_connector_create_state(connector);
++	if (IS_ERR(connector_state))
++		return connector_state;
++
++	drm_atomic_helper_connector_tv_state_init(connector_state, connector);
++
++	return connector_state;
+ }
+ 
+ static int
+@@ -489,7 +497,7 @@ vc4_vec_connector_get_property(struct drm_connector *connector,
+ static const struct drm_connector_funcs vc4_vec_connector_funcs = {
+ 	.detect = vc4_vec_connector_detect,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+-	.reset = vc4_vec_connector_reset,
++	.atomic_create_state = vc4_vec_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ 	.atomic_get_property = vc4_vec_connector_get_property,

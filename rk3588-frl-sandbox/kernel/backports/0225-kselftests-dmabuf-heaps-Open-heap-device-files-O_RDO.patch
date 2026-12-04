@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "T.J. Mercier" <tjmercier@google.com>
+Date: Tue, 11 Aug 2026 13:41:23 -0700
+Subject: [PATCH 225/260] kselftests: dmabuf-heaps: Open heap device files
+ O_RDONLY
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Write permissions on the /dev/dma_heap/* device files are not required
+to issue ioctls and allocate dmabufs. Applications should be opening
+these file as O_RDONLY. The BPF dmabuf_iter selftest already does
+this. [1]
+
+Users are pointing to these selftests as examples of how use dmabuf,
+and encountering permission errors on systems where write permissions
+are not available on /dev/dma_heap/*. Apply the principle of least
+privilege to selftests which open dmabuf heaps by removing the write
+access mode and using O_RDONLY for the open() instead.
+
+The same is true for the vgem test using /dev/dri/card.
+
+[1] https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/tools/testing/selftests/bpf/prog_tests/dmabuf_iter.c?h=v7.1#n49
+
+Signed-off-by: T.J. Mercier <tjmercier@google.com>
+Acked-by: John Stultz <jstultz@google.com>
+Acked-by: Sumit Semwal <sumit.semwal@linaro.org>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Christian König <christian.koenig@amd.com>
+Link: https://lore.kernel.org/r/20260811204123.3198370-1-tjmercier@google.com
+(cherry picked from commit 840b349e1ad4fc4716db482e6daa6a9509639466)
+---
+ tools/testing/selftests/dmabuf-heaps/dmabuf-heap.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/dmabuf-heaps/dmabuf-heap.c b/tools/testing/selftests/dmabuf-heaps/dmabuf-heap.c
+index 1d49df671919..36bfcb66af63 100644
+--- a/tools/testing/selftests/dmabuf-heaps/dmabuf-heap.c
++++ b/tools/testing/selftests/dmabuf-heaps/dmabuf-heap.c
+@@ -48,7 +48,7 @@ static int open_vgem(void)
+ 
+ 		snprintf(name, 80, "%s%u", drmstr, i);
+ 
+-		fd = open(name, O_RDWR);
++		fd = open(name, O_RDONLY);
+ 		if (fd < 0)
+ 			continue;
+ 
+@@ -96,7 +96,7 @@ static int dmabuf_heap_open(char *name)
+ 	if (ret < 0)
+ 		ksft_exit_fail_msg("snprintf failed! %d\n", ret);
+ 
+-	fd = open(buf, O_RDWR);
++	fd = open(buf, O_RDONLY);
+ 	if (fd < 0)
+ 		ksft_exit_fail_msg("open %s failed: %s\n", buf, strerror(errno));
+ 

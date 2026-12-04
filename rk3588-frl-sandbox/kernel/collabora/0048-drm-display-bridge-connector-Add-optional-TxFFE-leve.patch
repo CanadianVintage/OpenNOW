@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Date: Fri, 12 Jun 2026 14:39:36 +0300
+Subject: [PATCH 48/56] drm/display: bridge-connector: Add optional TxFFE level
+ control
+
+Provide infrastructure to manage frl_set_ffe_level via an optional
+callback to be invoked by the FRL link training helper when the sink
+requests a TxFFE (Transmitter Feed-Forward Equalization) level increase.
+
+Also provide a max_ffe_level field indicating the maximum TxFFE level
+the source can advertise during link training (0..3, per HDMI 2.1 spec).
+The level is raised incrementally up to this limit before giving up.
+
+Signed-off-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+(cherry picked from commit 914f27a586e4dca4d07fd9a688f56d72f498f841)
+---
+ .../gpu/drm/display/drm_bridge_connector.c    | 24 +++++++++++++++-
+ drivers/gpu/drm/drm_connector.c               | 15 +++++++++-
+ include/drm/drm_bridge.h                      | 21 ++++++++++++++
+ include/drm/drm_connector.h                   | 28 +++++++++++++++++++
+ 4 files changed, 86 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/display/drm_bridge_connector.c b/drivers/gpu/drm/display/drm_bridge_connector.c
+index 5952779d2589..0843c8079b6a 100644
+--- a/drivers/gpu/drm/display/drm_bridge_connector.c
++++ b/drivers/gpu/drm/display/drm_bridge_connector.c
+@@ -706,6 +706,20 @@ static int drm_bridge_connector_frl_fallback_tmds(struct drm_connector *connecto
+ 	return bridge->funcs->hdmi_frl_fallback_tmds(bridge);
+ }
+ 
++static int drm_bridge_connector_frl_set_ffe_level(struct drm_connector *connector,
++						  u8 ffe_level)
++{
++	struct drm_bridge_connector *bridge_connector =
++		to_drm_bridge_connector(connector);
++	struct drm_bridge *bridge;
++
++	bridge = bridge_connector->bridge_hdmi;
++	if (!bridge)
++		return -EINVAL;
++
++	return bridge->funcs->hdmi_frl_set_ffe_level(bridge, ffe_level);
++}
++
+ static const struct drm_edid *
+ drm_bridge_connector_read_edid(struct drm_connector *connector)
+ {
+@@ -1048,7 +1062,8 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
+ 			     !bridge->funcs->hdmi_frl_set_ltp ||
+ 			     !bridge->funcs->hdmi_frl_tx_start ||
+ 			     !bridge->funcs->hdmi_frl_tx_stop ||
+-			     !bridge->funcs->hdmi_frl_fallback_tmds))
++			     !bridge->funcs->hdmi_frl_fallback_tmds ||
++			     (!bridge->funcs->hdmi_frl_set_ffe_level && bridge->max_ffe_level)))
+ 				return ERR_PTR(-EINVAL);
+ 
+ 			bridge_connector->bridge_hdmi = drm_bridge_get(bridge);
+@@ -1162,6 +1177,10 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
+ 			bridge_connector->hdmi_funcs.supported_frl_lanes =
+ 				bridge_connector->bridge_hdmi->max_frl_lanes;
+ 
++		if (bridge_connector->bridge_hdmi->max_ffe_level)
++			bridge_connector->hdmi_funcs.supported_ffe_level =
++				bridge_connector->bridge_hdmi->max_ffe_level;
++
+ 		if (bridge_connector->bridge_hdmi->max_bpc)
+ 			bridge_connector->hdmi_funcs.max_bpc =
+ 				bridge_connector->bridge_hdmi->max_bpc;
+@@ -1196,6 +1215,9 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
+ 				drm_bridge_connector_frl_tx_stop;
+ 			bridge_connector->hdmi_funcs.frl_fallback_tmds =
+ 				drm_bridge_connector_frl_fallback_tmds;
++			if (bridge_connector->bridge_hdmi->max_ffe_level)
++				bridge_connector->hdmi_funcs.frl_set_ffe_level =
++					drm_bridge_connector_frl_set_ffe_level;
+ 		}
+ 
+ 		ret = drmm_connector_hdmi_init(drm, connector,
+diff --git a/drivers/gpu/drm/drm_connector.c b/drivers/gpu/drm/drm_connector.c
+index 20c6a4aef4f6..de0d6ac036cf 100644
+--- a/drivers/gpu/drm/drm_connector.c
++++ b/drivers/gpu/drm/drm_connector.c
+@@ -644,7 +644,8 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
+ 	     !hdmi_funcs->frl_set_ltp ||
+ 	     !hdmi_funcs->frl_tx_start ||
+ 	     !hdmi_funcs->frl_tx_stop ||
+-	     !hdmi_funcs->frl_fallback_tmds)) {
++	     !hdmi_funcs->frl_fallback_tmds ||
++	     (!hdmi_funcs->frl_set_ffe_level && hdmi_funcs->supported_ffe_level))) {
+ 		drm_err(dev, "FRL callbacks missing for HDMI 2.1+\n");
+ 		return -EINVAL;
+ 	}
+@@ -719,6 +720,18 @@ int drmm_connector_hdmi_init(struct drm_device *dev,
+ 		return -EINVAL;
+ 	}
+ 
++	if (hdmi_funcs->supported_ffe_level) {
++		if (hdmi_funcs->supported_hdmi_ver < HDMI_VERSION_2_1) {
++			drm_err(dev, "FFE level not allowed by spec\n");
++			return -EINVAL;
++		}
++
++		if (hdmi_funcs->supported_ffe_level > HDMI_2_1_FRL_FFE_LEVEL_MAX) {
++			drm_err(dev, "FFE level exceeds spec limit\n");
++			return -EINVAL;
++		}
++	}
++
+ 	/*
+ 	 * drm_connector_attach_max_bpc_property() requires the
+ 	 * connector to have a state.
+diff --git a/include/drm/drm_bridge.h b/include/drm/drm_bridge.h
+index b82147a1bee7..393ee057a0bd 100644
+--- a/include/drm/drm_bridge.h
++++ b/include/drm/drm_bridge.h
+@@ -683,6 +683,20 @@ struct drm_bridge_funcs {
+ 	 */
+ 	int (*hdmi_frl_fallback_tmds)(struct drm_bridge *bridge);
+ 
++	/**
++	 * @hdmi_frl_set_ffe_level:
++	 *
++	 * Optional callback used to increase the per-lane TxFFE
++	 * (Transmitter Feed-Forward Equalization) level when the sink
++	 * requests stronger equalization during LTS:3.
++	 *
++	 * Bridges that implement this callback must set the
++	 * DRM_BRIDGE_OP_HDMI_FRL flag in their &drm_bridge->ops.
++	 *
++	 * @ffe_level: target TxFFE level (0..3).
++	 */
++	int (*hdmi_frl_set_ffe_level)(struct drm_bridge *bridge, u8 ffe_level);
++
+ 	/**
+ 	 * @hdmi_frl_rate_valid:
+ 	 *
+@@ -1266,6 +1280,13 @@ struct drm_bridge {
+ 	 */
+ 	u8 max_frl_lanes;
+ 
++	/**
++	 * @max_ffe_level: Maximum TxFFE (Transmitter Feed-Forward Equalization)
++	 * level the HDMI bridge supports. Valid range is 0..3, as defined by
++	 * HDMI 2.1 spec. This is only relevant if @DRM_BRIDGE_OP_HDMI is set.
++	 */
++	u8 max_ffe_level;
++
+ 	/**
+ 	 * @max_bpc: Maximum bits per char the HDMI bridge supports. Allowed
+ 	 * values are 8, 10 and 12. This is only relevant if
+diff --git a/include/drm/drm_connector.h b/include/drm/drm_connector.h
+index 822afbcb6477..f4a915ba16af 100644
+--- a/include/drm/drm_connector.h
++++ b/include/drm/drm_connector.h
+@@ -1551,6 +1551,16 @@ struct drm_connector_hdmi_funcs {
+ 	 */
+ 	u8 supported_frl_lanes;
+ 
++	/**
++	 * @supported_ffe_level: Maximum TxFFE (Transmitter Feed-Forward 
++	 * Equalization) level supported by the source for the advertised FRL 
++	 * rate.
++	 *
++	 * Valid range is 0..3, as defined by HDMI 2.1 spec. Only meaningful
++	 * when drm_connector_hdmi_frl_supported() returns true.
++	 */
++	u8 supported_ffe_level;
++
+ 	/**
+ 	 * @supported_formats:
+ 	 *
+@@ -1730,6 +1740,24 @@ struct drm_connector_hdmi_funcs {
+ 	 */
+ 	int (*frl_fallback_tmds)(struct drm_connector *connector);
+ 
++	/**
++	 * @frl_set_ffe_level:
++	 *
++	 * Optional callback invoked by the FRL link training helper from
++	 * LTS:3 when the sink requests a TxFFE (Transmitter Feed-Forward
++	 * Equalization) level increase on one or more lanes. The helper
++	 * increments the level incrementally up to
++	 * &drm_connector_hdmi.max_ffe_level before giving up.
++	 *
++	 * Bridges that do not implement this callback will cause the helper
++	 * to fall back to LTS:L (legacy TMDS) on any FFE level update
++	 * request from the sink.
++	 *
++	 * Returns:
++	 * 0 on success, a negative error code otherwise.
++	 */
++	int (*frl_set_ffe_level)(struct drm_connector *connector, u8 ffe_level);
++
+ 	/**
+ 	 * @avi:
+ 	 *

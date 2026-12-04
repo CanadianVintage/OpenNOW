@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Karl Mehltretter <kmehltretter@gmail.com>
+Date: Tue, 29 Sep 2026 07:48:35 +0200
+Subject: [PATCH 026/260] udmabuf: respect the device's maximum segment size
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+get_sg_table() merges physically contiguous pages without accounting
+for the mapping device's maximum segment size. This affects both
+importer mappings and the udmabuf misc device mapping used for CPU
+access.
+
+With DMA_API_DEBUG enabled, DMA_BUF_IOCTL_SYNC on a 64 MiB udmabuf
+reports:
+
+  DMA-API: misc udmabuf: mapping sg segment longer than device claims to
+  support [len=65884160] [max=65536]
+
+Use sg_alloc_table_from_pages_segment() with the mapping device's
+maximum segment size. Return -EINVAL if the limit is smaller than
+PAGE_SIZE because the page-based allocator cannot honor it.
+
+Before commit 5bf888673e0d ("udmabuf: Do not create malformed
+scatterlists"), each entry covered one page.
+
+Fixes: 5bf888673e0d ("udmabuf: Do not create malformed scatterlists")
+Reviewed-by: Jason Gunthorpe <jgg@nvidia.com>
+Assisted-by: LLM
+Signed-off-by: Karl Mehltretter <kmehltretter@gmail.com>
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Vivek Kasireddy <vivek.kasireddy@intel.com>
+Link: https://patch.msgid.link/20260929054835.94118-1-kmehltretter@gmail.com
+(cherry picked from commit 1ecab8b0bad393750c60cc3819ce9c256595463c)
+---
+ drivers/dma-buf/udmabuf.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/dma-buf/udmabuf.c b/drivers/dma-buf/udmabuf.c
+index df6dd0046242..018937435356 100644
+--- a/drivers/dma-buf/udmabuf.c
++++ b/drivers/dma-buf/udmabuf.c
+@@ -133,15 +133,22 @@ static struct sg_table *get_sg_table(struct device *dev, struct dma_buf *buf,
+ {
+ 	struct udmabuf *ubuf = buf->priv;
+ 	struct sg_table *sg;
++	unsigned int max_segment;
+ 	int ret;
+ 
++	max_segment = dma_get_max_seg_size(dev);
++	/* The SG allocator requires a segment limit of at least PAGE_SIZE. */
++	if (max_segment < PAGE_SIZE)
++		return ERR_PTR(-EINVAL);
++
+ 	sg = kzalloc_obj(*sg);
+ 	if (!sg)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	ret = sg_alloc_table_from_pages(sg, ubuf->pages, ubuf->pagecount, 0,
+-					ubuf->pagecount << PAGE_SHIFT,
+-					GFP_KERNEL);
++	ret = sg_alloc_table_from_pages_segment(sg, ubuf->pages, ubuf->pagecount,
++						0, ubuf->pagecount << PAGE_SHIFT,
++						max_segment,
++						GFP_KERNEL);
+ 	if (ret < 0)
+ 		goto err_alloc;
+ 
