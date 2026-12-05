@@ -6,8 +6,9 @@ that can be used or judged on the board. The plan:
 <https://claude.ai/artifact/GtLvMUPUWNHd8LRJDqZnd7>. The stage 0 audit it
 starts from: <https://claude.ai/artifact/XvtM1ydMXvfaPnMNJCjeTX>.
 
-Nothing in this folder changes the **Stable** (`rk3588/`) or **Beta**
-(`rk3588-frl-sandbox/`) images, and nothing here has run on the board yet.
+The GameCloud kernel is also the **Beta** image's kernel. Nothing here
+changes the **Stable** image (`rk3588/`), and nothing here has run on the
+board yet.
 
 ## Kernel (`kernel/`)
 
@@ -52,9 +53,8 @@ clock driver; each says so at its top, and the code they change is the same.
 
 Where they came from: Armbian's `patch/kernel/archive/rockchip64-7.4` at
 armbian/build `1b7b414`; drm-misc-next at `45a0af0666f5`; Collabora's
-`cristicc/hdmi-frl` at `0bc93fd`; ours from `rk3588-frl-sandbox/kernel/opennow/`
-(the same patches Beta carries) plus `0012`. These are copies: GameCloud's
-kernel is its own fork and changes here never affect Beta.
+`cristicc/hdmi-frl` at `0bc93fd`; ours were written for the Beta FRL work (PRs 15-17)
+plus `0012`. GameCloud's kernel is its own fork.
 
 Changes from the stage 0 lists, found while building:
 
@@ -66,22 +66,21 @@ Changes from the stage 0 lists, found while building:
 - The K400 keyboard's receiver works as a plain USB keyboard and mouse, so
   no Logitech driver is built.
 
-### Build
+### Build and where it runs
 
-GitHub Actions builds it on every pull request that touches this folder
-(**GameCloud kernel** in the Actions tab). Two artifacts come out:
+The GameCloud kernel is the **Beta** image's kernel, so there are still just
+two images: Stable and Beta. The **RK3588 Beta image** workflow builds it
+(with `config/beta.config`, the few extras Beta's Debian needs: systemd,
+the text console, debugfs), runs the DRM self-tests (`kunit/`), and puts it
+on the Beta SD card image. See `rk3588-frl-sandbox/README.md`.
 
-- `gamecloud-kernel`: the GameCloud kernel. `Image`, the board's `.dtb`,
-  the final `config`, `System.map` and `build-info.txt`.
-- `gamecloud-kernel-board-test`: the same kernel plus
-  `config/board-test.config`, which adds what Beta's Debian (systemd, sway,
-  Claude Code) needs. GameCloud has no programs of its own yet, so this is
-  how the kernel gets its first board test: on a **copy** of the Beta card.
+`config/beta.config` comes off again once GameCloud has its own programs
+instead of Debian.
 
 To build locally on Linux (cross-compiling from x86 needs
 `gcc-aarch64-linux-gnu`):
 
 ```sh
-bash gamecloud/kernel/build.sh out/                      # GameCloud kernel
-bash gamecloud/kernel/build.sh out/ gamecloud/kernel/config/board-test.config
+bash gamecloud/kernel/build.sh out/                                  # GameCloud only
+bash gamecloud/kernel/build.sh out/ gamecloud/kernel/config/beta.config   # Beta's kernel
 ```

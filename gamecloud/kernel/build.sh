@@ -88,7 +88,8 @@ release=$(cat "$work/build/include/config/kernel.release")
 cp "$work/build/arch/arm64/boot/Image" "$out/Image"
 cp "$work/build/arch/arm64/boot/dts/$BOARD_DTB" "$out/"
 cp "$work/build/.config" "$out/config"
-cp "$work/build/System.map" "$out/"
+cp "$work/build/System.map" "$work/build/modules.builtin" "$work/build/modules.builtin.modinfo" "$out/"
+echo "$release" > "$out/kernel.release"
 {
   echo "GameCloud kernel $release"
   echo "Linux $LINUX_TAG ($LINUX_COMMIT) + $count patches"
