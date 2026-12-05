@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:50 +0100
+Subject: [PATCH 176/260] drm/tests: Switch to
+ drm_atomic_helper_connector_create_state
+
+The tests connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-20-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 66b02e19a092a29a6608ac52e4900f84efa78e16)
+---
+ drivers/gpu/drm/tests/drm_atomic_commit_test.c | 2 +-
+ drivers/gpu/drm/tests/drm_atomic_test.c        | 2 +-
+ drivers/gpu/drm/tests/drm_connector_test.c     | 4 ++--
+ drivers/gpu/drm/tests/drm_probe_helper_test.c  | 2 +-
+ 4 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/tests/drm_atomic_commit_test.c b/drivers/gpu/drm/tests/drm_atomic_commit_test.c
+index ff69bade19b8..6ccb001f6264 100644
+--- a/drivers/gpu/drm/tests/drm_atomic_commit_test.c
++++ b/drivers/gpu/drm/tests/drm_atomic_commit_test.c
+@@ -51,9 +51,9 @@ static const struct drm_encoder_helper_funcs drm_atomic_test_encoder_funcs = {
+ };
+ 
+ static const struct drm_connector_funcs dummy_connector_funcs = {
++	.atomic_create_state	= drm_atomic_helper_connector_create_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+-	.reset			= drm_atomic_helper_connector_reset,
+ };
+ 
+ static int drm_atomic_test_dummy_get_modes(struct drm_connector *connector)
+diff --git a/drivers/gpu/drm/tests/drm_atomic_test.c b/drivers/gpu/drm/tests/drm_atomic_test.c
+index ea91bec6569e..541a0062f143 100644
+--- a/drivers/gpu/drm/tests/drm_atomic_test.c
++++ b/drivers/gpu/drm/tests/drm_atomic_test.c
+@@ -23,9 +23,9 @@ static const struct drm_connector_helper_funcs drm_atomic_init_connector_helper_
+ };
+ 
+ static const struct drm_connector_funcs drm_atomic_init_connector_funcs = {
++	.atomic_create_state	= drm_atomic_helper_connector_create_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+-	.reset			= drm_atomic_helper_connector_reset,
+ };
+ 
+ static struct drm_atomic_test_priv *create_device(struct kunit *test)
+diff --git a/drivers/gpu/drm/tests/drm_connector_test.c b/drivers/gpu/drm/tests/drm_connector_test.c
+index 3368aedd4e66..2856294bafda 100644
+--- a/drivers/gpu/drm/tests/drm_connector_test.c
++++ b/drivers/gpu/drm/tests/drm_connector_test.c
+@@ -48,9 +48,9 @@ static const struct drm_connector_hdmi_funcs dummy_hdmi_funcs = {
+ };
+ 
+ static const struct drm_connector_funcs dummy_funcs = {
++	.atomic_create_state	= drm_atomic_helper_connector_create_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+-	.reset			= drm_atomic_helper_connector_reset,
+ };
+ 
+ static int dummy_ddc_xfer(struct i2c_adapter *adapter,
+@@ -202,9 +202,9 @@ static struct kunit_suite drmm_connector_init_test_suite = {
+ };
+ 
+ static const struct drm_connector_funcs dummy_dynamic_init_funcs = {
++	.atomic_create_state	= drm_atomic_helper_connector_create_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+-	.reset			= drm_atomic_helper_connector_reset,
+ 	.destroy		= drm_connector_cleanup,
+ };
+ 
+diff --git a/drivers/gpu/drm/tests/drm_probe_helper_test.c b/drivers/gpu/drm/tests/drm_probe_helper_test.c
+index db0e4f5df275..ebc0392585e7 100644
+--- a/drivers/gpu/drm/tests/drm_probe_helper_test.c
++++ b/drivers/gpu/drm/tests/drm_probe_helper_test.c
+@@ -25,9 +25,9 @@ static const struct drm_connector_helper_funcs drm_probe_helper_connector_helper
+ };
+ 
+ static const struct drm_connector_funcs drm_probe_helper_connector_funcs = {
++	.atomic_create_state	= drm_atomic_helper_connector_create_state,
+ 	.atomic_destroy_state	= drm_atomic_helper_connector_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_connector_duplicate_state,
+-	.reset			= drm_atomic_helper_connector_reset,
+ };
+ 
+ static int drm_probe_helper_test_init(struct kunit *test)

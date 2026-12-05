@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Surber <me@timsurber.de>
+Date: Wed, 2 Dec 2026 21:00:35 +0100
+Subject: [PATCH 03/56] [FROM-ML] drm/rockchip: vop2: Reset the AXI master
+ after detaching the IOMMU
+
+Asserting the AXI reset in vop2_disable(), while the IOMMU is still
+attached, can hang RK3588 hard when buffers are mapped into or unmapped
+from the VOP's IOMMU domain at the same time, e.g. when a KMS client
+exits and fbcon takes the display back.
+
+Assert the reset after the IOMMU is detached instead. Mapping and
+unmapping buffers then no longer goes through the VOP's IOMMU, so it
+cannot race with the reset.
+
+Fixes: 67a391e50271 ("drm/rockchip: vop2: Reset AXI and DCLK to improve robustness")
+Signed-off-by: Tim Surber <me@timsurber.de>
+Reviewed-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Tested-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Link: https://patch.msgid.link/20261202200037.309413-1-me@timsurber.de
+Signed-off-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+(cherry picked from commit 8c45204b53d239fd2d9843cd2affe2ef4d22d25a)
+---
+ drivers/gpu/drm/rockchip/rockchip_drm_vop2.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
+index b30a387b58d2..ac1e2acaf0eb 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
+@@ -975,10 +975,11 @@ static int vop2_enable(struct vop2 *vop2)
+ 
+ static void vop2_disable(struct vop2 *vop2)
+ {
+-	vop2_reset_assert_deassert(vop2, vop2->axi_rst);
+-
+ 	rockchip_drm_dma_detach_device(vop2->drm, vop2->dev);
+ 
++	/* Resetting with the IOMMU still attached can hang the SoC */
++	vop2_reset_assert_deassert(vop2, vop2->axi_rst);
++
+ 	regcache_drop_region(vop2->map, 0, vop2_regmap_config.max_register);
+ 
+ 	vop2_core_clks_disable_unprepare(vop2);

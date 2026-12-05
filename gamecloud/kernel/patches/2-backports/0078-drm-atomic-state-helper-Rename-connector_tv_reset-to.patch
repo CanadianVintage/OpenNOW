@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Thu, 22 Oct 2026 14:31:02 +0200
+Subject: [PATCH 078/260] drm/atomic-state-helper: Rename connector_tv_reset to
+ state_init
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Recent commits renamed other reset helpers to use the state_init
+suffix when they only initialize properties rather than allocate or
+update the object state itself.
+
+drm_atomic_helper_connector_tv_reset() falls in the same category:
+it initializes the analog TV properties from the kernel command line
+defaults without allocating any state. It also reads the connector
+state through connector->state, coupling it to the reset path.
+
+Rename it to drm_atomic_helper_connector_tv_state_init() and pass
+the connector state explicitly as a parameter. This decouples it
+from the reset hook and prepares for the conversion to
+atomic_create_state where connector->state is not yet assigned.
+
+Reviewed-by: Maíra Canal <mcanal@igalia.com>
+Link: https://lore.kernel.org/r/20261022-drm-no-more-connector-reset-v2-3-0b7e4e85b1e8@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 27411554b73b2de2e230df3fefc6821485b3d509)
+---
+ drivers/gpu/drm/drm_atomic_state_helper.c | 13 +++++++------
+ drivers/gpu/drm/sun4i/sun4i_tv.c          |  2 +-
+ drivers/gpu/drm/vc4/vc4_vec.c             |  2 +-
+ include/drm/drm_atomic_state_helper.h     |  3 ++-
+ 4 files changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_atomic_state_helper.c b/drivers/gpu/drm/drm_atomic_state_helper.c
+index 565947c544fe..3534925636d5 100644
+--- a/drivers/gpu/drm/drm_atomic_state_helper.c
++++ b/drivers/gpu/drm/drm_atomic_state_helper.c
+@@ -501,16 +501,17 @@ void drm_atomic_helper_connector_tv_margins_state_init(struct drm_connector_stat
+ EXPORT_SYMBOL(drm_atomic_helper_connector_tv_margins_state_init);
+ 
+ /**
+- * drm_atomic_helper_connector_tv_reset - Resets Analog TV connector properties
++ * drm_atomic_helper_connector_tv_state_init - Initializes Analog TV connector properties
++ * @state: the DRM state object
+  * @connector: DRM connector
+  *
+- * Resets the analog TV properties attached to a connector
++ * Initializes the analog TV properties attached to a connector
+  */
+-void drm_atomic_helper_connector_tv_reset(struct drm_connector *connector)
++void drm_atomic_helper_connector_tv_state_init(struct drm_connector_state *state,
++					       struct drm_connector *connector)
+ {
+ 	struct drm_device *dev = connector->dev;
+ 	struct drm_cmdline_mode *cmdline = &connector->cmdline_mode;
+-	struct drm_connector_state *state = connector->state;
+ 	struct drm_property *prop;
+ 	uint64_t val;
+ 
+@@ -571,9 +572,9 @@ void drm_atomic_helper_connector_tv_reset(struct drm_connector *connector)
+ 							   prop, &val))
+ 			state->tv.hue = val;
+ 
+-	drm_atomic_helper_connector_tv_margins_state_init(connector->state, connector);
++	drm_atomic_helper_connector_tv_margins_state_init(state, connector);
+ }
+-EXPORT_SYMBOL(drm_atomic_helper_connector_tv_reset);
++EXPORT_SYMBOL(drm_atomic_helper_connector_tv_state_init);
+ 
+ /**
+  * drm_atomic_helper_connector_tv_check - Validate an analog TV connector state
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tv.c b/drivers/gpu/drm/sun4i/sun4i_tv.c
+index 8de687367270..3f67b1ed6489 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tv.c
+@@ -408,7 +408,7 @@ static const struct drm_connector_helper_funcs sun4i_tv_comp_connector_helper_fu
+ static void sun4i_tv_connector_reset(struct drm_connector *connector)
+ {
+ 	drm_atomic_helper_connector_reset(connector);
+-	drm_atomic_helper_connector_tv_reset(connector);
++	drm_atomic_helper_connector_tv_state_init(connector->state, connector);
+ }
+ 
+ static const struct drm_connector_funcs sun4i_tv_comp_connector_funcs = {
+diff --git a/drivers/gpu/drm/vc4/vc4_vec.c b/drivers/gpu/drm/vc4/vc4_vec.c
+index 215b5d3dc5c5..7ab77f97df31 100644
+--- a/drivers/gpu/drm/vc4/vc4_vec.c
++++ b/drivers/gpu/drm/vc4/vc4_vec.c
+@@ -380,7 +380,7 @@ vc4_vec_connector_detect(struct drm_connector *connector, bool force)
+ static void vc4_vec_connector_reset(struct drm_connector *connector)
+ {
+ 	drm_atomic_helper_connector_reset(connector);
+-	drm_atomic_helper_connector_tv_reset(connector);
++	drm_atomic_helper_connector_tv_state_init(connector->state, connector);
+ }
+ 
+ static int
+diff --git a/include/drm/drm_atomic_state_helper.h b/include/drm/drm_atomic_state_helper.h
+index 4dac741af22c..5e8619aeef21 100644
+--- a/include/drm/drm_atomic_state_helper.h
++++ b/include/drm/drm_atomic_state_helper.h
+@@ -71,7 +71,8 @@ void __drm_atomic_helper_connector_reset(struct drm_connector *connector,
+ void drm_atomic_helper_connector_reset(struct drm_connector *connector);
+ struct drm_connector_state *
+ drm_atomic_helper_connector_create_state(struct drm_connector *connector);
+-void drm_atomic_helper_connector_tv_reset(struct drm_connector *connector);
++void drm_atomic_helper_connector_tv_state_init(struct drm_connector_state *state,
++					       struct drm_connector *connector);
+ int drm_atomic_helper_connector_tv_check(struct drm_connector *connector,
+ 					 struct drm_atomic_commit *state);
+ void drm_atomic_helper_connector_tv_margins_state_init(struct drm_connector_state *state,

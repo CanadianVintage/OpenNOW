@@ -1,0 +1,77 @@
+name: GameCloud kernel
+
+# Builds the GameCloud kernel (gamecloud/kernel/): plain Linux 7.4 for the
+# Orange Pi 5 Max, configured from empty, everything built in. It has its
+# own folder, cache and artifacts, and never touches the Stable or Beta
+# images or their workflows.
+#
+# Two kernels come out of one source tree:
+#   gamecloud-kernel             the real GameCloud kernel
+#   gamecloud-kernel-board-test  the same plus what a copy of the Beta
+#                                card's Debian needs, for the first board test
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/gamecloud-kernel.yml"
+      - "gamecloud/kernel/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gamecloud-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gamecloud-kernel
+            extra: ""
+          - name: gamecloud-kernel-board-test
+            extra: gamecloud/kernel/config/board-test.config
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison bc libssl-dev libelf-dev
+
+      - name: Build
+        env:
+          WORK_DIR: ${{ runner.temp }}/work
+        run: |
+          bash gamecloud/kernel/build.sh "$RUNNER_TEMP/out" ${{ matrix.extra }} \
+            2>&1 | tee "$RUNNER_TEMP/build.log"
+          # Count compiler warnings so new ones are noticed.
+          grep -c ': warning:' "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/out/warnings.txt" || true
+          grep ': warning:' "$RUNNER_TEMP/build.log" >> "$RUNNER_TEMP/out/warnings.txt" || true
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo '```'
+            cat "$RUNNER_TEMP/out/build-info.txt" 2>/dev/null || tail -n 30 "$RUNNER_TEMP/build.log"
+            echo "Compiler warnings: $(head -n 1 "$RUNNER_TEMP/out/warnings.txt" 2>/dev/null || echo '?')"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+          if-no-files-found: error

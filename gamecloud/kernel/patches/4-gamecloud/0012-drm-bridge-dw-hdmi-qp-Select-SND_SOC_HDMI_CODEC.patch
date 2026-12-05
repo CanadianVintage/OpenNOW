@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 5 Dec 2026 15:15:50 +0000
+Subject: [PATCH] drm/bridge: dw-hdmi-qp: Select SND_SOC_HDMI_CODEC
+
+The dw-hdmi-qp bridge registers its HDMI audio through the generic
+hdmi-codec driver (drm_hdmi_audio_helper), but nothing selects that
+codec. On a configuration built only for a board with dw-hdmi-qp, such
+as the RK3588, HDMI audio then silently has no codec.
+
+Select SND_SOC_HDMI_CODEC when ASoC is enabled, as the other bridges
+that use hdmi-codec do.
+---
+ drivers/gpu/drm/bridge/synopsys/Kconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/Kconfig b/drivers/gpu/drm/bridge/synopsys/Kconfig
+index a46df7583..c1551c44c 100644
+--- a/drivers/gpu/drm/bridge/synopsys/Kconfig
++++ b/drivers/gpu/drm/bridge/synopsys/Kconfig
+@@ -55,6 +55,7 @@ config DRM_DW_HDMI_CEC
+ 
+ config DRM_DW_HDMI_QP
+ 	tristate
++	select SND_SOC_HDMI_CODEC if SND_SOC
+ 	select DRM_DISPLAY_HDMI_HELPER
+ 	select DRM_DISPLAY_HDMI_STATE_HELPER
+ 	select DRM_DISPLAY_HELPER
+-- 
+2.43.0
+

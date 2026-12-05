@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 21:02:39 +0000
+Subject: [PATCH 11/11] drm/rockchip: dw_hdmi_qp: Tell the PHY the colour depth
+ in FRL mode
+
+The HDPTX PHY's pixel clock generator (CMN_REG(0086) PLL_PCG_CLK_SEL) is
+set from the colour depth in the LCPLL FRL rates too (9, 18, 24, 40 and
+48 Gbps). Rockchip's vendor driver passes it in FRL mode with its
+COLOR_DEPTH_10BIT flag; the FRL glue only passed it in TMDS mode, so
+10-bit output over FRL ran with the 8-bit setting.
+
+With the 40 Gbps cap, 4K120 only fits at 8 bits, which hid this. At
+48 Gbps the core picks 10 bits for 4K120, which matches the reported
+flicker "above 10 Gbps per lane". The PHY register settings for 48 Gbps
+are otherwise identical to the vendor driver's.
+
+Pass the colour depth in FRL mode as well, and keep it when link
+training steps the rate down. The frl_phy_bpc module parameter (default
+on) goes back to the old behaviour for an A/B test on the board.
+
+OpenNOW sandbox patch, not from Collabora.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W63qWysuhz49gLgeCxcAQF
+---
+ .../gpu/drm/rockchip/dw_hdmi_qp-rockchip.c    | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+index f57e4872f0a4..d5e0fc0158f4 100644
+--- a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+@@ -113,8 +113,24 @@ struct rockchip_hdmi_qp {
+ 	int port_id;
+ 	const struct rockchip_hdmi_qp_ctrl_ops *ctrl_ops;
+ 	unsigned long long tmds_char_rate;
++	/* Colour depth last given to the PHY, kept for FRL rate fallback */
++	unsigned int phy_bpc;
+ };
+ 
++/*
++ * OpenNOW sandbox: in FRL mode the HDPTX PHY's pixel clock generator needs to
++ * know the colour depth (CMN_REG(0086) PLL_PCG_CLK_SEL), as Rockchip's vendor
++ * driver does with its COLOR_DEPTH_10BIT flag. Collabora's FRL code only passed
++ * it in TMDS mode, so 10-bit over FRL ran with the 8-bit setting. With the
++ * 40 Gbps cap, 4K120 only fit at 8 bits, which hid the problem; 48 Gbps allows
++ * 10 bits. This is the likely cause of the flicker above 10 Gbps per lane.
++ * Set to N to go back to Collabora's behaviour for a comparison on the board.
++ */
++static bool frl_phy_bpc = true;
++module_param(frl_phy_bpc, bool, 0644);
++MODULE_PARM_DESC(frl_phy_bpc,
++		 "Tell the HDMI PHY the colour depth in FRL mode (default: Y)");
++
+ struct rockchip_hdmi_qp_ctrl_ops {
+ 	void (*io_init)(struct rockchip_hdmi_qp *hdmi);
+ 	void (*enc_init)(struct rockchip_hdmi_qp *hdmi, struct rockchip_crtc_state *state);
+@@ -284,6 +300,8 @@ dw_hdmi_qp_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
+ 		mode = PHY_HDMI_MODE_FRL;
+ 		phy_cfg.hdmi.frl.rate_per_lane = conn_state->hdmi.frl_rate_per_lane;
+ 		phy_cfg.hdmi.frl.lanes = conn_state->hdmi.frl_lanes;
++		if (frl_phy_bpc)
++			phy_cfg.hdmi.bpc = dw_hdmi_qp_rockchip_phy_bpc(s, conn_state);
+ 	} else {
+ 		s->frl_enabled = false;
+ 		mode = PHY_HDMI_MODE_TMDS;
+@@ -304,6 +322,7 @@ dw_hdmi_qp_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
+ 	}
+ 
+ 	hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
++	hdmi->phy_bpc = phy_cfg.hdmi.bpc;
+ 
+ 	s->output_type = DRM_MODE_CONNECTOR_HDMIA;
+ 	s->output_bpc = conn_state->hdmi.output_bpc;
+@@ -409,6 +428,8 @@ static int dw_hdmi_qp_rk3588_set_frl_rate(struct dw_hdmi_qp *dw_hdmi, void *data
+ 
+ 	phy_cfg.hdmi.frl.rate_per_lane = rate_per_lane;
+ 	phy_cfg.hdmi.frl.lanes = lanes;
++	/* Keep the colour depth when link training steps the rate down */
++	phy_cfg.hdmi.bpc = hdmi->phy_bpc;
+ 
+ 	ret = phy_configure(hdmi->phy, &phy_cfg);
+ 	if (ret)

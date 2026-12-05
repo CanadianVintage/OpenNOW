@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 17:52:02 +0000
+Subject: [PATCH 5/6] drm/rockchip: dw_hdmi_qp: add the HDMI Colorspace
+ property
+
+The DW HDMI QP bridge already sends the HDR static metadata InfoFrame and
+offers HDR_OUTPUT_METADATA, but the connector has no Colorspace property,
+so userspace cannot signal BT.2020 colorimetry in the AVI InfoFrame.
+wlroots and KWin only enable HDR10 output when both properties exist.
+
+Create and attach the HDMI Colorspace property. The HDMI state helper
+already fills the AVI colorimetry from the connector state.
+
+Same change as the beta image's
+rk3588/image/kernel/0001-drm-rockchip-dw_hdmi_qp-add-HDMI-Colorspace-property.patch,
+which Collabora's branch doesn't have.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W63qWysuhz49gLgeCxcAQF
+---
+ drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+index 2799c60632de..3d6d81319853 100644
+--- a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+@@ -24,6 +24,7 @@
+ #include <drm/bridge/dw_hdmi_qp.h>
+ #include <drm/display/drm_hdmi_helper.h>
+ #include <drm/drm_bridge_connector.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_of.h>
+ 
+@@ -868,6 +869,21 @@ static int dw_hdmi_qp_rockchip_bind(struct device *dev, struct device *master,
+ 		return dev_err_probe(dev, PTR_ERR(connector),
+ 				     "Failed to init bridge connector\n");
+ 
++	/*
++	 * Offer the HDMI Colorspace property so userspace can signal BT.2020
++	 * colorimetry in the AVI InfoFrame alongside the HDR metadata the bridge
++	 * already sends. Compositors (wlroots, KWin) only enable HDR10 when both
++	 * properties exist. The HDMI state helper fills the AVI colorimetry from
++	 * the connector state, so nothing else is needed.
++	 */
++	ret = drm_mode_create_hdmi_colorspace_property(connector,
++			BIT(DRM_MODE_COLORIMETRY_BT2020_RGB) |
++			BIT(DRM_MODE_COLORIMETRY_BT2020_YCC));
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "Failed to create Colorspace property\n");
++	drm_connector_attach_colorspace_property(connector);
++
+ 	platform_set_drvdata(pdev, hdmi);
+ 
+ 	return 0;

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Date: Tue, 7 Apr 2026 00:33:45 +0300
+Subject: [PATCH 51/56] drm/rockchip: dw_hdmi_qp: Wire up TxFFE level control
+
+Implement the .set_ffe_level() PHY callback, enabling the FLT state
+machine to request FFE level adjustments from the PHY during FRL link
+training.
+
+The callback delegates to phy_configure() with the requested FFE level,
+using a dedicated flag to distinguish it from a regular rate
+reconfiguration.  This also requires setting platform's max_ffe_level,
+so the bridge knows the upper bound to advertise to the sink.
+
+Signed-off-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+(cherry picked from commit c939c3ad1e3697e5ae7c840117d220fe2bdc6f87)
+---
+ .../gpu/drm/rockchip/dw_hdmi_qp-rockchip.c    | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+index 7f99a9466bad..cdfad58de8d3 100644
+--- a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/hdmi.h>
+ #include <linux/hw_bitfield.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/media-bus-format.h>
+@@ -415,6 +416,23 @@ static int dw_hdmi_qp_rk3588_set_frl_rate(struct dw_hdmi_qp *dw_hdmi, void *data
+ 	return ret;
+ }
+ 
++static int dw_hdmi_qp_rk3588_set_ffe_level(struct dw_hdmi_qp *dw_hdmi, void *data,
++					   u8 ffe_level)
++{
++	struct rockchip_hdmi_qp *hdmi = (struct rockchip_hdmi_qp *)data;
++	union phy_configure_opts phy_cfg = {};
++	int ret;
++
++	phy_cfg.hdmi.frl.ffe_level = ffe_level;
++	phy_cfg.hdmi.frl.set_ffe_level = true;
++
++	ret = phy_configure(hdmi->phy, &phy_cfg);
++	if (ret)
++		dev_err(hdmi->dev, "Failed to set PHY FFE level: %d\n", ret);
++
++	return ret;
++}
++
+ static const struct dw_hdmi_qp_phy_ops rk3588_hdmi_phy_ops = {
+ 	.init		= dw_hdmi_qp_rk3588_phy_init,
+ 	.disable	= dw_hdmi_qp_rk3588_phy_disable,
+@@ -422,6 +440,7 @@ static const struct dw_hdmi_qp_phy_ops rk3588_hdmi_phy_ops = {
+ 	.enable_hpd	= dw_hdmi_qp_rk3588_enable_hpd,
+ 	.disable_hpd	= dw_hdmi_qp_rk3588_disable_hpd,
+ 	.set_frl_rate	= dw_hdmi_qp_rk3588_set_frl_rate,
++	.set_ffe_level	= dw_hdmi_qp_rk3588_set_ffe_level,
+ };
+ 
+ static enum drm_connector_status
+@@ -480,6 +499,7 @@ static const struct dw_hdmi_qp_phy_ops rk3576_hdmi_phy_ops = {
+ 	.enable_hpd	= dw_hdmi_qp_rk3576_enable_hpd,
+ 	.disable_hpd	= dw_hdmi_qp_rk3576_disable_hpd,
+ 	.set_frl_rate	= dw_hdmi_qp_rk3588_set_frl_rate,
++	.set_ffe_level	= dw_hdmi_qp_rk3588_set_ffe_level,
+ };
+ 
+ static void dw_hdmi_qp_rk3588_hpd_work(struct work_struct *work)
+@@ -744,6 +764,7 @@ static int dw_hdmi_qp_rockchip_bind(struct device *dev, struct device *master,
+ 	plat_data.max_bpc = 10;
+ 	plat_data.max_frl_rate_per_lane = cfg->max_frl_rate_per_lane;
+ 	plat_data.max_frl_lanes = cfg->max_frl_lanes;
++	plat_data.max_ffe_level = HDMI_2_1_FRL_FFE_LEVEL_MAX;
+ 
+ 	plat_data.supported_formats = BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444) |
+ 				      BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444) |

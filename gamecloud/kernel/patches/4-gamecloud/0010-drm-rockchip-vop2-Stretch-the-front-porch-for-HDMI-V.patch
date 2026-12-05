@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 20:57:13 +0000
+Subject: [PATCH 10/11] drm/rockchip: vop2: Stretch the front porch for HDMI
+ VRR on RK3588
+
+The VOP2 puts the vertical front porch at the end of the frame, and its
+dsp_vtotal can take effect at once (VTOTAL_IMD) instead of at the next
+frame start. Use that for adaptive sync when userspace sets VRR_ENABLED
+and every connector on the CRTC has a sink whose HDMI VRR range covers
+the mode:
+
+- atomic_check works out the longest frame from the sink's VRRmin
+  (clamped to the 13-bit vtotal field), only on a modeset or when
+  VRR_ENABLED changes.
+- At every frame start the interrupt sets vtotal to that longest frame,
+  unless a commit is still waiting to latch, in which case it keeps the
+  base vtotal.
+- After a commit's config done, atomic_flush reads the vertical counter
+  and cuts the current frame short at the current line plus ~20 us, but
+  never below the base vtotal.
+- VRR holds a vblank reference so the frame start interrupt runs on
+  every frame, and stops on disable. Turning VRR_ENABLED off brings the
+  longest frame back to the base vtotal.
+
+RK3588 only; other VOP2 versions and modes behave as before.
+
+OpenNOW sandbox patch, not from Collabora.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01W63qWysuhz49gLgeCxcAQF
+[GameCloud: context refreshed so it applies without Armbian's RK3562 VOP2
+patch, which we leave out. The code change itself is unchanged.]
+---
+ drivers/gpu/drm/rockchip/rockchip_drm_drv.h  |   5 +
+ drivers/gpu/drm/rockchip/rockchip_drm_vop2.c | 216 +++++++++++++++++++
+ drivers/gpu/drm/rockchip/rockchip_drm_vop2.h |  16 ++
+ 3 files changed, 237 insertions(+)
+
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
+index 49fb5064cd5c8211a6d2332a1d86fac228bffd75..b3fa4c095c9dacd1d5ae9aae93543ef931a4dc9d 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
+@@ -58,6 +58,11 @@ struct rockchip_crtc_state {
+ 	u32 bus_flags;
+ 	int color_space;
+ 	bool frl_enabled;
++	/*
++	 * OpenNOW sandbox, HDMI 2.1 VRR: longest vtotal a frame may stretch
++	 * to (the sink's minimum refresh rate), or 0 when VRR is off.
++	 */
++	u16 vrr_vtotal_max;
+ };
+ #define to_rockchip_crtc_state(s) \
+ 		container_of(s, struct rockchip_crtc_state, base)
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
+index 936b75f6b08858c5d77225cb5687cc461b24aa48..882dd3758b591022915706ebb9777bad36d7a14d 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
+@@ -21,6 +21,7 @@
+ #include <linux/reset.h>
+ #include <linux/swab.h>
+ 
++#include <drm/display/drm_hdmi_helper.h>
+ #include <drm/drm.h>
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_uapi.h>
+@@ -107,6 +108,11 @@ enum vop2_afbc_format {
+ #define VOP2_ACLK_RATE_DEFAULT		500000000UL
+ #define VOP2_ACLK_RATE_FRL		750000000UL
+ 
++/* Largest value of the 13-bit dsp_vtotal field */
++#define VOP2_VRR_VTOTAL_MAX		8191
++/* Vertical counter of a video port, in SYS_STATUS0..3 on the RK3588 */
++#define RK3588_SYS_STATUS__DSP_VCNT	GENMASK(28, 16)
++
+ /*
+  * bus-format types.
+  */
+@@ -1049,6 +1055,206 @@ static bool vop2_gamma_lut_in_use(struct vop2 *vop2, struct vop2_video_port *vp)
+ 	return gamma_en_vp_id != nr_vps && gamma_en_vp_id != vp->id;
+ }
+ 
++/*
++ * OpenNOW sandbox: HDMI 2.1 Variable Refresh Rate on the RK3588.
++ *
++ * The VOP2 starts the active area at vtotal - vsync_start lines from the
++ * sync pulse, so the vertical front porch sits at the end of the frame and
++ * a longer vtotal stretches it. dsp_vtotal can be made to take effect right
++ * away (VTOTAL_IMD) instead of at the next frame start, which allows:
++ *
++ * - at every frame start, set vtotal to the longest frame the sink accepts
++ *   (its VRRmin), so the frame waits in the front porch for new content;
++ * - when a commit arrives, cut the current frame short to the current line
++ *   plus a small margin, but never below the base vtotal (VRRmax), so the
++ *   new content starts on the next frame right away;
++ * - if a commit is still waiting for the next frame start (its config done
++ *   bit is still set), start the next frame with the base vtotal, so that
++ *   commit isn't delayed by a full-length frame.
++ *
++ * With no new content the frame repeats at the sink's minimum rate, which
++ * is what the sink expects.
++ */
++static void vop2_vrr_write_vtotal(struct vop2_video_port *vp, u32 vtotal)
++{
++	vop2_vp_write(vp, RK3568_VP_DSP_VTOTAL_VS_END,
++		      vtotal << 16 | RK3568_VP_DSP_VTOTAL_VS_END__VTOTAL_IMD |
++		      vp->vrr_vs_end);
++}
++
++/* Called from the frame start interrupt */
++static void vop2_crtc_vrr_frame_start(struct vop2_video_port *vp)
++{
++	u32 cfg_done;
++
++	spin_lock(&vp->vrr_lock);
++
++	if (vp->vrr_active) {
++		cfg_done = vop2_readl(vp->vop2, RK3568_REG_CFG_DONE);
++		vop2_vrr_write_vtotal(vp, cfg_done & BIT(vp->id) ?
++					  vp->vrr_vtotal : vp->vrr_vtotal_max);
++	}
++
++	spin_unlock(&vp->vrr_lock);
++}
++
++/* Called after a commit's config done: end the current frame early */
++static void vop2_crtc_vrr_flip(struct vop2_video_port *vp)
++{
++	unsigned long flags;
++	u32 line, vtotal;
++
++	spin_lock_irqsave(&vp->vrr_lock, flags);
++
++	if (vp->vrr_active) {
++		line = FIELD_GET(RK3588_SYS_STATUS__DSP_VCNT,
++				 vop2_readl(vp->vop2, RK3588_SYS_STATUS(vp->id)));
++		vtotal = max(line + vp->vrr_margin, (u32)vp->vrr_vtotal);
++
++		if (vtotal < vp->vrr_vtotal_max)
++			vop2_vrr_write_vtotal(vp, vtotal);
++	}
++
++	spin_unlock_irqrestore(&vp->vrr_lock, flags);
++}
++
++/*
++ * Start, change or stop VRR from atomic_flush. Once started, the frame start
++ * handling keeps running until the CRTC is disabled: turning VRR off only
++ * brings the longest frame back to the base vtotal, so that a stretched
++ * frame in flight ends cleanly.
++ */
++static void vop2_crtc_vrr_update(struct vop2_video_port *vp,
++				 struct drm_crtc_state *crtc_state)
++{
++	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc_state);
++	struct drm_display_mode *mode = &crtc_state->adjusted_mode;
++	u16 vtotal_max = vcstate->vrr_vtotal_max ?: mode->crtc_vtotal;
++	unsigned long flags;
++
++	if (!vp->vrr_active) {
++		if (!vcstate->vrr_vtotal_max)
++			return;
++
++		/* VRR needs the frame start interrupt on every frame */
++		if (drm_crtc_vblank_get(&vp->crtc))
++			return;
++
++		spin_lock_irqsave(&vp->vrr_lock, flags);
++		vp->vrr_vtotal = mode->crtc_vtotal;
++		vp->vrr_vs_end = mode->crtc_vsync_end - mode->crtc_vsync_start;
++		/* A commit cuts a frame short no sooner than ~20 us from now */
++		vp->vrr_margin = max(mode->crtc_clock * 20 / mode->crtc_htotal / 1000, 2);
++		vp->vrr_vtotal_max = vtotal_max;
++		vp->vrr_active = true;
++		spin_unlock_irqrestore(&vp->vrr_lock, flags);
++
++		drm_dbg_kms(vp->vop2->drm,
++			    "vp%d: VRR on, vtotal %u..%u (%u..%u Hz)\n",
++			    vp->id, vp->vrr_vtotal, vtotal_max,
++			    drm_mode_vrefresh(mode),
++			    (u32)DIV_ROUND_CLOSEST_ULL((u64)mode->crtc_clock * 1000,
++						       mode->crtc_htotal * vtotal_max));
++	} else if (vp->vrr_vtotal_max != vtotal_max) {
++		spin_lock_irqsave(&vp->vrr_lock, flags);
++		vp->vrr_vtotal_max = vtotal_max;
++		spin_unlock_irqrestore(&vp->vrr_lock, flags);
++
++		drm_dbg_kms(vp->vop2->drm, "vp%d: VRR %s\n", vp->id,
++			    vcstate->vrr_vtotal_max ? "on" : "off");
++	}
++
++	vop2_crtc_vrr_flip(vp);
++}
++
++static void vop2_crtc_vrr_stop(struct vop2_video_port *vp)
++{
++	unsigned long flags;
++
++	if (!vp->vrr_active)
++		return;
++
++	spin_lock_irqsave(&vp->vrr_lock, flags);
++	vp->vrr_active = false;
++	spin_unlock_irqrestore(&vp->vrr_lock, flags);
++
++	drm_crtc_vblank_put(&vp->crtc);
++}
++
++static bool vop2_connector_vrr_mode_in_range(struct drm_connector *connector,
++					     const struct drm_display_mode *mode)
++{
++	if (!connector->vrr_capable_property)
++		return false;
++
++	if (!IS_REACHABLE(CONFIG_DRM_DISPLAY_HELPER) ||
++	    !IS_ENABLED(CONFIG_DRM_DISPLAY_HDMI_HELPER))
++		return false;
++
++	return drm_hdmi_vrr_mode_in_range(&connector->display_info, mode);
++}
++
++/*
++ * Work out the longest vtotal of a frame when userspace asks for VRR
++ * (VRR_ENABLED) and every connector on the CRTC can use the sink's VRR range
++ * for this mode. Only recomputed on a modeset or when VRR_ENABLED changes.
++ */
++static int vop2_crtc_atomic_check_vrr(struct vop2_video_port *vp,
++				      struct drm_atomic_commit *state,
++				      struct drm_crtc_state *crtc_state)
++{
++	struct drm_crtc_state *old_crtc_state =
++		drm_atomic_get_old_crtc_state(state, &vp->crtc);
++	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc_state);
++	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
++	struct drm_connector_state *conn_state;
++	struct drm_connector *connector;
++	unsigned int vrr_min = 0;
++	u64 vtotal_max;
++	int i, ret;
++
++	if (!drm_atomic_crtc_needs_modeset(crtc_state) &&
++	    crtc_state->vrr_enabled == old_crtc_state->vrr_enabled)
++		return 0;
++
++	vcstate->vrr_vtotal_max = 0;
++
++	if (vp->vop2->version != VOP_VERSION_RK3588 ||
++	    !crtc_state->active || !crtc_state->vrr_enabled)
++		return 0;
++
++	if (mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLCLK))
++		return 0;
++
++	ret = drm_atomic_add_affected_connectors(state, &vp->crtc);
++	if (ret)
++		return ret;
++
++	for_each_new_connector_in_state(state, connector, conn_state, i) {
++		if (conn_state->crtc != &vp->crtc)
++			continue;
++
++		if (!vop2_connector_vrr_mode_in_range(connector, mode))
++			return 0;
++
++		vrr_min = max_t(unsigned int, vrr_min,
++				connector->display_info.hdmi.vrr_cap.vrr_min);
++	}
++
++	if (!vrr_min)
++		return 0;
++
++	vtotal_max = div_u64((u64)mode->crtc_clock * 1000,
++			     mode->crtc_htotal * vrr_min);
++	vtotal_max = min_t(u64, vtotal_max, VOP2_VRR_VTOTAL_MAX);
++	if (vtotal_max <= mode->crtc_vtotal)
++		return 0;
++
++	vcstate->vrr_vtotal_max = vtotal_max;
++
++	return 0;
++}
++
+ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+ 				     struct drm_atomic_commit *state)
+ {
+@@ -1065,6 +1271,8 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
+ 	drm_atomic_helper_disable_planes_on_crtc(old_crtc_state, false);
+ 
++	vop2_crtc_vrr_stop(vp);
++
+ 	drm_crtc_vblank_off(crtc);
+ 
+ 	/*
+@@ -2091,6 +2299,10 @@ static int vop2_crtc_atomic_check(struct drm_crtc *crtc,
+ 	if (ret)
+ 		return ret;
+ 
++	ret = vop2_crtc_atomic_check_vrr(vp, state, crtc_state);
++	if (ret)
++		return ret;
++
+ 	drm_atomic_crtc_state_for_each_plane(plane, crtc_state)
+ 		nplanes++;
+ 
+@@ -2132,6 +2344,8 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+ 		vop2_post_config(crtc, false, crtc_state, old_crtc_state);
+ 
+ 		vop2_cfg_done(vp);
++
++		vop2_crtc_vrr_update(vp, crtc_state);
+ 	}
+ 
+ 	spin_lock_irq(&crtc->dev->event_lock);
+@@ -2508,6 +2722,7 @@ static irqreturn_t vop2_isr(int irq, void *data)
+ 			}
+ 
+ 			if (irqs & VP_INT_FS_FIELD) {
++				vop2_crtc_vrr_frame_start(vp);
+ 				drm_crtc_handle_vblank(crtc);
+ 				spin_lock(&crtc->dev->event_lock);
+ 				if (vp->event) {
+@@ -2758,6 +2973,7 @@ static int vop2_create_crtcs(struct vop2 *vop2)
+ 			drm_crtc_enable_color_mgmt(&vp->crtc, 0, false, vp_data->gamma_lut_len);
+ 		}
+ 		init_completion(&vp->dsp_hold_completion);
++		spin_lock_init(&vp->vrr_lock);
+ 	}
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
+index 5a0ef4ee8227194e4c4662574fc34a5dc5c65dee..476e7bd59e017e98b13f5cbbd6ae79ad850690be 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
+@@ -262,6 +262,20 @@ struct vop2_video_port {
+ 	struct drm_pending_vblank_event *event;
+ 
+ 	unsigned int nlayers;
++
++	/*
++	 * OpenNOW sandbox, HDMI 2.1 VRR. While @vrr_active, every frame
++	 * starts with a vtotal of @vrr_vtotal_max, and a new commit cuts the
++	 * current frame short (but never below the base @vrr_vtotal), so the
++	 * new picture goes out as soon as it is ready. Guarded by @vrr_lock,
++	 * which the frame start interrupt also takes.
++	 */
++	spinlock_t vrr_lock;
++	bool vrr_active;
++	u16 vrr_vtotal;
++	u16 vrr_vtotal_max;
++	u16 vrr_vs_end;
++	u16 vrr_margin;
+ };
+ 
+ /**
+@@ -431,6 +445,7 @@ enum dst_factor_mode {
+ #define RK3568_OTP_WIN_EN			0x050
+ #define RK3568_LUT_PORT_SEL			0x058
+ #define RK3568_SYS_STATUS0			0x060
++#define RK3588_SYS_STATUS(vp)			(RK3568_SYS_STATUS0 + (vp) * 0x4)
+ #define RK3568_VP_LINE_FLAG(vp)			(0x70 + (vp) * 0x4)
+ #define RK3568_SYS0_INT_EN			0x80
+ #define RK3568_SYS0_INT_CLR			0x84
+@@ -513,6 +528,7 @@ enum dst_factor_mode {
+ #define RK3568_VP_DSP_HTOTAL_HS_END		0x48
+ #define RK3568_VP_DSP_HACT_ST_END		0x4C
+ #define RK3568_VP_DSP_VTOTAL_VS_END		0x50
++#define RK3568_VP_DSP_VTOTAL_VS_END__VTOTAL_IMD	BIT(15)
+ #define RK3568_VP_DSP_VACT_ST_END		0x54
+ #define RK3568_VP_DSP_VS_ST_END_F1		0x58
+ #define RK3568_VP_DSP_VACT_ST_END_F1		0x5C

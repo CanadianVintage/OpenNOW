@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Raag Jadav <raag.jadav@intel.com>
+Date: Wed, 21 Oct 2026 08:17:26 +0530
+Subject: [PATCH 061/260] drm: Log recovery method with wedged event
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Currently, drm_dev_wedged_event() logs a basic message of device being
+wedged, but doesn't print the recovery method used by the caller. Log it
+for easier bug report analysis.
+
+Signed-off-by: Raag Jadav <raag.jadav@intel.com>
+Reviewed-by: Christian König <christian.koenig@amd.com>
+Link: https://patch.msgid.link/20261021024726.250487-1-raag.jadav@intel.com
+Signed-off-by: Maarten Lankhorst <dev@lankhorst.se>
+(cherry picked from commit b6178f4d8fc5598b5708291dd91ec370cfa788f6)
+---
+ drivers/gpu/drm/drm_drv.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_drv.c b/drivers/gpu/drm/drm_drv.c
+index 68e0ad5a4298..494ee09fe831 100644
+--- a/drivers/gpu/drm/drm_drv.c
++++ b/drivers/gpu/drm/drm_drv.c
+@@ -603,8 +603,8 @@ int drm_dev_wedged_event(struct drm_device *dev, unsigned long method,
+ 		/* No complete entry written, do the best we can at this point. */
+ 		snprintf(event_string.buffer, event_string.size, "%s", "WEDGED=unknown");
+ 
+-	drm_info(dev, "device wedged, %s\n", method == DRM_WEDGE_RECOVERY_NONE ?
+-		 "but no recovery needed" : "needs recovery");
++	drm_info(dev, "device wedged with method %#lx, %s\n", method,
++		 method == DRM_WEDGE_RECOVERY_NONE ? "no recovery needed" : "needs recovery");
+ 
+ 	if (info && (info->comm[0] != '\0') && (info->pid >= 0)) {
+ 		snprintf(pid_string, sizeof(pid_string), "PID=%u", info->pid);

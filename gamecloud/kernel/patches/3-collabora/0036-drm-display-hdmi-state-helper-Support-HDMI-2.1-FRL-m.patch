@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+Date: Wed, 25 Mar 2026 01:34:26 +0200
+Subject: [PATCH 36/56] drm/display: hdmi-state-helper: Support HDMI 2.1 FRL
+ mode validation
+
+HDMI 2.1 sinks that support Fixed Rate Link (FRL) can accept pixel
+clocks that exceed their maximum TMDS character rate.  The existing
+hdmi_clock_valid() helper unconditionally rejects any mode whose clock
+surpasses max_tmds_clock, making it impossible to validate modes that
+would be transported over FRL.
+
+Extend hdmi_clock_valid() to fall through to an FRL validation path when
+the TMDS clock limit is exceeded for both source and sink, as well as
+when the mode computed rate falls into the FRL domain:
+
+- Verify the source FRL support by the use of the newly introduced
+  drm_connector_hdmi_frl_supported() helper
+
+- Verify the sink advertises FRL capability via max_frl_rate_per_lane
+  and max_lanes fields parsed from the HF-VSDB in the sink EDID
+
+- Compute the FRL bandwidth range (assuming 16b/18b encoding) that would
+  be required to support the mode, and reject if the source & sink
+  constraints cannot handle it
+
+Moreover, add a new frl_gbps_out argument to store the negotiated FRL
+rate that is able to handle the mode and wire this up in
+hdmi_compute_clock() for setting HDMI connection state
+.frl_{rate_per_lane,lanes} fields, which will be needed to implement
+helpers to enable/disable FRL and managing the link training state
+machine.
+
+Signed-off-by: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+(cherry picked from commit 901653d6df2e2828361dca83fe3a87c74ce14efc)
+---
+ .../gpu/drm/display/drm_hdmi_state_helper.c   | 57 +++++++++++++++----
+ 1 file changed, 45 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/gpu/drm/display/drm_hdmi_state_helper.c b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+index 7889a65f0802..32ae2ddd9b5b 100644
+--- a/drivers/gpu/drm/display/drm_hdmi_state_helper.c
++++ b/drivers/gpu/drm/display/drm_hdmi_state_helper.c
+@@ -553,17 +553,36 @@ sink_supports_format_bpc(const struct drm_connector *connector,
+ static enum drm_mode_status
+ hdmi_clock_valid(const struct drm_connector *connector,
+ 		 const struct drm_display_mode *mode,
+-		 unsigned long long clock)
++		 unsigned long long clock,
++		 unsigned int *frl_gbps_out)
+ {
+-	const struct drm_connector_hdmi_funcs *funcs = connector->hdmi.funcs;
+ 	const struct drm_display_info *info = &connector->display_info;
++	const struct drm_connector_hdmi *hdmi = &connector->hdmi;
++	const struct drm_connector_hdmi_funcs *funcs = hdmi->funcs;
++	int ret;
+ 
+-	if (info->max_tmds_clock && clock > info->max_tmds_clock * 1000)
+-		return MODE_CLOCK_HIGH;
++	if (clock > HDMI_2_0_TMDS_CHAR_RATE_MAX_HZ ||
++	    (hdmi->max_tmds_char_rate && clock > hdmi->max_tmds_char_rate) ||
++	    (info->max_tmds_clock && clock > info->max_tmds_clock * 1000)) {
++		unsigned int min_frl_gbps, max_frl_gbps;
+ 
+-	if (connector->hdmi.max_tmds_char_rate &&
+-	    clock > connector->hdmi.max_tmds_char_rate)
+-		return MODE_CLOCK_HIGH;
++		if (!drm_connector_hdmi_frl_supported(connector) ||
++		    !hdmi_is_valid_frl_config(info->hdmi.max_frl_rate_per_lane,
++					      info->hdmi.max_lanes))
++			return MODE_CLOCK_HIGH;
++
++		ret = hdmi_frl_bandwidth_range_from_clock(clock,
++				hdmi->max_frl_rate_per_lane * hdmi->max_frl_lanes,
++				info->hdmi.max_frl_rate_per_lane * info->hdmi.max_lanes,
++				&min_frl_gbps, &max_frl_gbps);
++		if (ret)
++			return MODE_CLOCK_HIGH;
++
++		if (frl_gbps_out)
++			*frl_gbps_out = max_frl_gbps;
++
++		return MODE_OK;
++	}
+ 
+ 	if (funcs && funcs->tmds_char_rate_valid) {
+ 		enum drm_mode_status status;
+@@ -573,6 +592,9 @@ hdmi_clock_valid(const struct drm_connector *connector,
+ 			return status;
+ 	}
+ 
++	if (frl_gbps_out)
++		*frl_gbps_out = 0;
++
+ 	return MODE_OK;
+ }
+ 
+@@ -584,21 +606,32 @@ hdmi_compute_clock(const struct drm_connector *connector,
+ {
+ 	enum drm_mode_status status;
+ 	unsigned long long clock;
++	unsigned int frl_rate_needed;
+ 
+ 	clock = drm_hdmi_compute_mode_clock(mode, bpc, fmt);
+ 	if (!clock)
+ 		return -EINVAL;
+ 
+-	status = hdmi_clock_valid(connector, mode, clock);
++	status = hdmi_clock_valid(connector, mode, clock, &frl_rate_needed);
+ 	if (status != MODE_OK)
+ 		return -EINVAL;
+ 
+ 	conn_state->hdmi.tmds_char_rate = clock;
+ 
+-	/* TODO: also check drm_display_info.hdmi.scdc.scrambling.low_rates */
+-	conn_state->hdmi.scrambler_needed = (clock > HDMI_1_3_TMDS_CHAR_RATE_MAX_HZ);
++	if (!frl_rate_needed) {
++		/* TODO: also check drm_display_info.hdmi.scdc.scrambling.low_rates */
++		conn_state->hdmi.scrambler_needed = (clock > HDMI_1_3_TMDS_CHAR_RATE_MAX_HZ);
+ 
+-	return 0;
++		conn_state->hdmi.frl_rate_per_lane = 0;
++		conn_state->hdmi.frl_lanes = 0;
++		return 0;
++	}
++
++	conn_state->hdmi.scrambler_needed = false;
++
++	return hdmi_frl_config_from_bandwidth(frl_rate_needed,
++					      &conn_state->hdmi.frl_rate_per_lane,
++					      &conn_state->hdmi.frl_lanes);
+ }
+ 
+ static bool
+@@ -975,7 +1008,7 @@ drm_hdmi_connector_mode_valid(struct drm_connector *connector,
+ 	if (!clock)
+ 		return MODE_ERROR;
+ 
+-	return hdmi_clock_valid(connector, mode, clock);
++	return hdmi_clock_valid(connector, mode, clock, NULL);
+ }
+ EXPORT_SYMBOL(drm_hdmi_connector_mode_valid);
+ 
