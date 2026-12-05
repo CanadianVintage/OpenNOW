@@ -1,6 +1,6 @@
 # RK3588 Beta image (HDMI 2.1 FRL + VRR)
 
-The **Beta** image: an experimental kernel and SD card image for the Orange
+The **Beta** image: the GameCloud kernel on an SD card image for the Orange
 Pi 5 Max, for getting HDMI 2.1 FRL (4K120/4K144 at 10-bit full colour) and
 VRR working, with Claude Code installed for remote board tests. (It used to
 be called card B, or the FRL sandbox; the folder keeps its old name.) The
@@ -62,20 +62,15 @@ To update Claude Code later, ask Claude to run
 
 ## What's in the kernel
 
-Armbian's Linux 7.4-rc5 kernel for the RK3588, plus three layers of patches,
-applied in this order:
+Beta runs the **GameCloud kernel** (`gamecloud/kernel/`, see
+`gamecloud/README.md`): plain Linux 7.4 for the Orange Pi 5 Max, configured
+from empty, with everything built in and no modules. Beta adds a few
+features its Debian needs (`gamecloud/kernel/config/beta.config`: systemd,
+the text console, debugfs for board tests). It carries the kept Armbian
+fixes, the graphics-tree backports, Collabora's HDMI 2.1 FRL series and our
+changes, in `gamecloud/kernel/patches/`.
 
-| Folder | What | Pinned to |
-| --- | --- | --- |
-| `kernel/backports/` | 260 newer graphics-tree commits Collabora's work depends on | drm-misc-next `45a0af0666f5` |
-| `kernel/collabora/` | Collabora's unreleased HDMI 2.1 FRL series (56 commits) | `cristicc/hdmi-frl` at `0bc93fd` |
-| `kernel/opennow/` | Our changes (below) | this repository |
-
-Each folder's `SOURCE` file says exactly where its patches came from and what
-was left out. We never write to Collabora's repository; their commits are
-copied here as patch files.
-
-Our changes (`kernel/opennow/`):
+Our changes (`gamecloud/kernel/patches/4-gamecloud/`):
 
 1. **FRL only.** Every mode goes over FRL, never the older TMDS signal. If
    the TV doesn't advertise FRL, no modes are offered. If link training
@@ -89,7 +84,7 @@ Our changes (`kernel/opennow/`):
    test decides whether a cap has to come back.
 4. **HDR colour space** property, the same patch the Stable image carries.
 5. KUnit tests for all of the above, and Collabora's own tests ported to
-   their latest code (some no longer compiled after their Dec 4 rebase).
+   their latest code (in `gamecloud/kernel/kunit/`, run only in the tests).
 6. **HDMI 2.1 VRR** (patches 0007 to 0010): the VTEM packet, the
    `vrr_capable` property sway looks at, and VOP2 front-porch stretching.
    The Beta image turns on adaptive sync in sway. See `notes/vrr.md`.
@@ -97,6 +92,8 @@ Our changes (`kernel/opennow/`):
    FRL mode too, as the vendor driver does. It can be turned off at runtime
    for an A/B test (`rockchipdrm.frl_phy_bpc`). See
    `notes/link-training-review.md`.
+8. **HDMI audio codec** (patch 0012): dw-hdmi-qp now pulls in the HDMI
+   audio codec driver, which a trimmed kernel otherwise leaves out.
 
 The policies are opt-in flags, set only for the RK3588, so other drivers and
 the RK3576 behave as before.
@@ -108,33 +105,36 @@ board. `notes/vrr.md` explains the VRR layer and how to check it.
 ## How it's built
 
 `.github/workflows/rk3588-frl-sandbox.yml` (**RK3588 Beta image**) runs on
-pull requests that touch this folder, or by hand from the Actions tab:
+pull requests that touch this folder or `gamecloud/kernel/`, or by hand from
+the Actions tab:
 
-- **KUnit tests in QEMU** (`kunit.sh`): applies the same patch stack to
-  Linux v7.4-rc5 and runs the DRM test suites (809 tests) on an emulated
-  arm64 machine. This checks the logic, not the HDMI signal.
-- **Kernel** (`build-kernel.sh`): Armbian's build framework, with the three
-  patch folders as user patches. The packages keep Armbian's "edge" names so
-  the Stable image builder installs them unchanged.
-- **Image**: a copy of the Stable `rk3588/image/` builder, given the Beta
-  kernel, the extra files in `rootfs/` (sway's adaptive sync, the Claude
-  Code services and sign-in page, the SSH setting) and
-  `image/claude-code.sh`, which the copy runs at the end of its chroot step
-  to install Claude Code, tmux and avahi (for `opennow-box.local`). The Stable folder
-  itself is never changed. The artifact is `opennow-box-image-beta` and the
-  file is named `opennow-box-beta-orangepi5-max-<version>.img.xz`.
+- **KUnit tests in QEMU** (`gamecloud/kernel/kunit/kunit.sh`): applies the
+  GameCloud patches plus the test-only ones and runs the DRM test suites (804 tests) on
+  an emulated arm64 machine. This checks the logic, not the HDMI signal.
+- **Kernel** (`gamecloud/kernel/build.sh` with `config/beta.config`): plain
+  Linux, no Armbian build framework. The artifact is `gamecloud-kernel-beta`.
+- **Image**: a copy of the Stable `rk3588/image/` builder, given the extra
+  files in `rootfs/` (sway's adaptive sync, the Claude Code services and
+  sign-in page, the SSH setting), `image/claude-code.sh` (Claude Code, tmux
+  and avahi for `opennow-box.local`) and `image/gamecloud-kernel.sh`, which
+  removes Armbian's kernel and installs the GameCloud kernel as
+  `/boot/Image`, `/boot/dtb` and `/boot/uInitrd`. Both scripts run at the end
+  of the copy's chroot step. The Stable folder itself is never changed. The
+  artifact is `opennow-box-image-beta` and the file is named
+  `opennow-box-beta-orangepi5-max-<version>.img.xz`.
 
 To run the tests locally:
 
 ```sh
 git clone --depth 1 --branch v7.4-rc5 https://github.com/torvalds/linux
-git clone --depth 1 https://github.com/armbian/build   # then check out 1b7b414
-bash rk3588-frl-sandbox/kunit.sh linux build
+bash gamecloud/kernel/kunit/kunit.sh linux
 ```
 
 ## Updating Collabora's series
 
 Collabora rebases their branch often. To move to a newer head: fetch it,
 cherry-pick the new commits onto the same base, re-export with
-`git format-patch --zero-commit`, update `kernel/collabora/SOURCE`, and check
-that our patches still apply and the tests pass.
+`git format-patch --zero-commit`, replace the ones in
+`gamecloud/kernel/patches/3-collabora/`, update the pin in
+`gamecloud/README.md`, and check that our patches still apply and the tests
+pass.

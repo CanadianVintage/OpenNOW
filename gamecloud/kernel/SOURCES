@@ -1,0 +1,23 @@
+# Everything the GameCloud kernel is built from, pinned. build.sh reads this
+# file and refuses to build if a download doesn't match.
+
+# Linux itself. 7.4 isn't released yet (rc5 is the newest on 2026-12-05);
+# move to the final 7.4 release when it is out. Moving to 7.5 is a new
+# GameCloud release, installed on the board only after testing.
+LINUX_REPO=https://github.com/torvalds/linux
+LINUX_TAG=v7.4-rc5
+LINUX_COMMIT=fe6ff8d5d675c01793b9f051d16055dd4aa75244
+
+# Firmware built into the kernel (there are no modules and no /lib/firmware).
+# From linux-firmware, whose WHENCE file gives each file's licence.
+FIRMWARE_REPO=https://gitlab.com/kernel-firmware/linux-firmware
+FIRMWARE_TAG=20261124
+# 2.5GbE chip (Realtek RTL8125B)
+FIRMWARE_1=rtl_nic/rtl8125b-2.fw
+FIRMWARE_1_SHA256=529bf1c25c97ff52b401090d00ff89cc22351012336e5a0c9662728a3ee909ef
+# GPU (Mali-G610, Panthor driver)
+FIRMWARE_2=arm/mali/arch10.8/mali_csffw.bin
+FIRMWARE_2_SHA256=a27847ea11f8efb3136340c3ba8aab413ae25145eeb4a7f64ff5edd829a2405b
+
+# The one board this kernel is for: its device tree comes from Linux itself.
+BOARD_DTB=rockchip/rk3588-orangepi-5-max.dtb
