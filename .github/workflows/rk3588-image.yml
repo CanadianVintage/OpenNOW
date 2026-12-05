@@ -1,7 +1,7 @@
-name: RK3588 SD card image
+name: RK3588 Stable image
 
-# Builds a ready-to-flash SD card image for the Orange Pi 5 Max that boots
-# straight into OpenNOW. It uses the OpenNOW .deb from the newest successful
+# Builds the Stable ready-to-flash SD card image for the Orange Pi 5 Max that
+# boots straight into OpenNOW (plus the separate vendor-kernel image). It uses the OpenNOW .deb from the newest successful
 # "RK3588 ARM64 build and test" run on main.
 
 on:
@@ -171,7 +171,8 @@ jobs:
       matrix:
         include:
           - kernel: edge
-            artifact: opennow-box-image
+            artifact: opennow-box-image-stable
+            prefix: opennow-box-stable-
           - kernel: vendor
             artifact: opennow-box-image-vendor
     steps:
@@ -238,6 +239,20 @@ jobs:
             bash rk3588/image/build-image.sh "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
           ls -lh "$RUNNER_TEMP/image-out"
 
+      - name: Name the Stable image
+        if: matrix.prefix
+        env:
+          PREFIX: ${{ matrix.prefix }}
+        run: |
+          cd "$RUNNER_TEMP/image-out"
+          for f in opennow-box-*.img.xz; do
+            new=${f/opennow-box-/$PREFIX}
+            sudo mv "$f" "$new"
+            sudo rm -f "$f.sha256"
+            sha256sum "$new" | sudo tee "$new.sha256" >/dev/null
+          done
+          ls -lh
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
@@ -258,7 +273,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: opennow-box-image
+          name: opennow-box-image-stable
           path: ${{ runner.temp }}/image
 
       - name: Install QEMU and image tools

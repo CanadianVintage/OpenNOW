@@ -8,10 +8,20 @@ too (see [Other boards](#other-boards)).
 
 ## Get the SD card image
 
-1. Open the repository's **Actions** tab and pick **RK3588 SD card image**.
-2. Open the newest green run and download **opennow-box-image**.
-3. Unzip the download. Inside is `opennow-box-orangepi5-max-<version>.img.xz`
-   and its `.sha256` checksum.
+There are two images:
+
+- **Stable** (this folder): Linux 7.3, the one to use day to day.
+- **Beta** ([`rk3588-frl-sandbox/`](../rk3588-frl-sandbox/README.md)): the
+  experimental HDMI 2.1 FRL + VRR kernel, with Claude Code for remote board
+  tests. Keep it on its own microSD card.
+
+To get Stable:
+
+1. Open the repository's **Actions** tab and pick **RK3588 Stable image**.
+2. Open the newest green run and download **opennow-box-image-stable**.
+3. Unzip the download. Inside is
+   `opennow-box-stable-orangepi5-max-<version>.img.xz` and its `.sha256`
+   checksum.
 
 The same run also builds **opennow-box-image-vendor**
 (`opennow-box-orangepi5-max-vendor-<version>.img.xz`), the experimental 4K120
@@ -192,7 +202,7 @@ chip or the 8BitDo receivers. Those need the board. The files are in
 
 The image targets the Orange Pi 5 Max by default. Any RK3588 or RK3588S board
 that Armbian publishes a Debian trixie minimal image for should work: run the
-**RK3588 SD card image** workflow by hand and set **board** to its Armbian
+**RK3588 Stable image** workflow by hand and set **board** to its Armbian
 name, or pass `BOARD=<name>` to `build-image.sh`. For the original Orange Pi 5,
 use `orangepi5`: connect it with a 5V 4A supply, and use a USB-C to USB-A
 adapter for a fourth receiver, since it has three USB-A ports.

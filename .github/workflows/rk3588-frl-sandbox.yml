@@ -1,9 +1,11 @@
-name: RK3588 FRL sandbox
+name: RK3588 Beta image
 
-# Experimental HDMI 2.1 FRL kernel and SD card image (card B). This never
-# touches the stable beta image: it has its own folder (rk3588-frl-sandbox/),
-# its own kernel and its own artifact name. It reuses the beta image builder
-# unchanged, giving it the sandbox kernel packages instead of the beta ones.
+# Beta SD card image (was "card B" / the FRL sandbox): the experimental
+# HDMI 2.1 FRL + VRR kernel, plus Claude Code for Remote Control board tests.
+# This never touches the Stable image: it has its own folder
+# (rk3588-frl-sandbox/), its own kernel and its own artifact name. It builds
+# from a copy of the Stable image builder, giving it the Beta kernel packages
+# and extra files instead of the Stable ones.
 
 on:
   workflow_dispatch:
@@ -31,7 +33,7 @@ env:
   # backports and Collabora's patches were fitted onto exactly this tree.
   ARMBIAN_BUILD_REF: 1b7b414ee0b8483eea851d3d5284ed6743aaa568
   LINUX_TAG: v7.4-rc5
-  # Same versions as the beta image, so the sway and MPP caches are shared.
+  # Same versions as the Stable image, so the sway and MPP caches are shared.
   SWAY_REF: "1.12"
   WLROOTS_REF: "0.20.1"
   MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
@@ -175,7 +177,7 @@ jobs:
           if-no-files-found: error
 
   image:
-    name: Build sandbox SD card image
+    name: Build Beta SD card image
     needs: [kunit, kernel, sway, mpp]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -220,26 +222,28 @@ jobs:
       - name: Install image tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xz-utils e2fsprogs fdisk
 
-      - name: Build image with the sandbox kernel
+      - name: Build image with the Beta kernel
         env:
           ARMBIAN_URL: ${{ inputs.armbian_url }}
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
-          # Work on a copy of the beta builder, so the sandbox's extra files
-          # (rk3588-frl-sandbox/rootfs/, such as sway's adaptive sync) never
-          # end up in rk3588/image itself.
+          # Work on a copy of the Stable builder, so Beta's extra files
+          # (rk3588-frl-sandbox/rootfs/: sway's adaptive sync, the Claude Code
+          # services, the SSH setting) and its Claude Code install never end
+          # up in rk3588/image.
           cp -r rk3588/image "$RUNNER_TEMP/image-src"
           cp -r rk3588-frl-sandbox/rootfs/. "$RUNNER_TEMP/image-src/rootfs/"
-          # The sandbox kernel packages carry Armbian's "edge" names, so the
-          # beta builder installs them in place of the 7.3 edge kernel.
+          cat rk3588-frl-sandbox/image/claude-code.sh >> "$RUNNER_TEMP/image-src/configure-rootfs.sh"
+          # The Beta kernel packages carry Armbian's "edge" names, so the
+          # builder installs them in place of the 7.3 edge kernel.
           sudo BOARD="$BOARD" KERNEL_BRANCH=edge SWAY_DIR="$RUNNER_TEMP/sway" \
             MPP_DIR="$RUNNER_TEMP/mpp" KERNEL_DIR="$RUNNER_TEMP/kernel" \
             bash "$RUNNER_TEMP/image-src/build-image.sh" "${debs[0]}" "$RUNNER_TEMP/image-out" "$ARMBIAN_URL"
-          # Name the image so it can't be mistaken for the beta one.
+          # Name the image so it can't be mistaken for the Stable one.
           cd "$RUNNER_TEMP/image-out"
           for f in opennow-box-*.img.xz; do
-            new=${f/opennow-box-/opennow-box-frl-sandbox-}
+            new=${f/opennow-box-/opennow-box-beta-}
             sudo mv "$f" "$new"
             sudo rm -f "$f.sha256"
             sha256sum "$new" | sudo tee "$new.sha256" >/dev/null
@@ -248,7 +252,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opennow-box-image-frl-sandbox
+          name: opennow-box-image-beta
           path: ${{ runner.temp }}/image-out/*
           compression-level: 0
           retention-days: 14
