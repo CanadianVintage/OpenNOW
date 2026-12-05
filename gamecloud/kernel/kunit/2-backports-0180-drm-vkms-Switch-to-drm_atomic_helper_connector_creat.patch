@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Ripard <mripard@kernel.org>
+Date: Fri, 30 Oct 2026 16:13:54 +0100
+Subject: [PATCH 180/260] drm/vkms: Switch to
+ drm_atomic_helper_connector_create_state
+
+The vkms connector implementation uses the deprecated
+drm_atomic_helper_connector_reset() as its reset hook.
+
+Switch to drm_atomic_helper_connector_create_state() instead.
+
+Reviewed-by: Thomas Zimmermann <tzimmermann@suse.de>
+Link: https://patch.msgid.link/20261030-drm-no-more-connector-reset-v3-24-30e71d92c327@kernel.org
+Signed-off-by: Maxime Ripard <mripard@kernel.org>
+(cherry picked from commit 510d36ddecce13e38fd98f6a01235003097d1eed)
+---
+ drivers/gpu/drm/vkms/vkms_connector.c | 2 +-
+ drivers/gpu/drm/vkms/vkms_writeback.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/vkms/vkms_connector.c b/drivers/gpu/drm/vkms/vkms_connector.c
+index b0a6b212d3f4..57138027966f 100644
+--- a/drivers/gpu/drm/vkms/vkms_connector.c
++++ b/drivers/gpu/drm/vkms/vkms_connector.c
+@@ -37,7 +37,7 @@ static enum drm_connector_status vkms_connector_detect(struct drm_connector *con
+ static const struct drm_connector_funcs vkms_connector_funcs = {
+ 	.detect = vkms_connector_detect,
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+-	.reset = drm_atomic_helper_connector_reset,
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };
+diff --git a/drivers/gpu/drm/vkms/vkms_writeback.c b/drivers/gpu/drm/vkms/vkms_writeback.c
+index ecf29a2c0c8e..858df1f89f66 100644
+--- a/drivers/gpu/drm/vkms/vkms_writeback.c
++++ b/drivers/gpu/drm/vkms/vkms_writeback.c
+@@ -26,7 +26,7 @@ static const u32 vkms_wb_formats[] = {
+ 
+ static const struct drm_connector_funcs vkms_wb_connector_funcs = {
+ 	.fill_modes = drm_helper_probe_single_connector_modes,
+-	.reset = drm_atomic_helper_connector_reset,
++	.atomic_create_state = drm_atomic_helper_connector_create_state,
+ 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };

@@ -58,6 +58,7 @@ jobs:
 
       - name: Run the DRM KUnit tests
         run: |
+          set -o pipefail
           bash gamecloud/kernel/kunit/kunit.sh "$RUNNER_TEMP/linux" \
             | tee "$RUNNER_TEMP/kunit.log"
 
@@ -99,6 +100,7 @@ jobs:
         env:
           WORK_DIR: ${{ runner.temp }}/work
         run: |
+          set -o pipefail
           bash gamecloud/kernel/build.sh "$RUNNER_TEMP/kernel" gamecloud/kernel/config/beta.config \
             2>&1 | tee "$RUNNER_TEMP/build.log"
           warnings=$(grep -c ': warning:' "$RUNNER_TEMP/build.log" || true)
