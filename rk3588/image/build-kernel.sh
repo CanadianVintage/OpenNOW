@@ -38,14 +38,25 @@ mkdir -p "$patch_dir"
 for patch in "$here"/kernel/*.patch; do
   cp "$patch" "$patch_dir/zz-opennow-$(basename "$patch")"
 done
-echo "Building Armbian edge kernel $major_minor for $board at armbian/build $ref with:"
+# Armbian follows the newest point release, and its pinned patches stop applying
+# once a newer one contains the same fixes. Hold the release Stable was built
+# with; bump it together with ARMBIAN_BUILD_REF.
+kernel_tag=v7.3.6
+[[ "$kernel_tag" == "v$major_minor".* ]] || { echo "$kernel_tag is not a $major_minor release" >&2; exit 1; }
+mkdir -p "$work/build/userpatches/extensions"
+cat > "$work/build/userpatches/extensions/opennow-kernel-tag.sh" <<EOF
+function post_family_config__opennow_kernel_tag() {
+	declare -g KERNELBRANCH="tag:$kernel_tag"
+}
+EOF
+echo "Building Armbian edge kernel $kernel_tag for $board at armbian/build $ref with:"
 ls "$patch_dir"
 
 cd "$work/build"
 ./compile.sh kernel \
   BOARD="$board" BRANCH=edge \
   KERNEL_CONFIGURE=no KERNEL_GIT=shallow \
-  SHARE_LOG=no
+  SHARE_LOG=no ENABLE_EXTENSIONS=opennow-kernel-tag
 
 # Armbian writes kernel packages under output/debs (and, in newer versions,
 # output/packages-hashed). Keep the image and device tree packages.
