@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 01:49:24 +0000
+Subject: [PATCH] drm/tests: hdmi: Test stopping and replugging an FRL link
+
+---
+ .../drm/tests/drm_hdmi_state_helper_test.c    | 197 ++++++++++++++++++
+ 1 file changed, 197 insertions(+)
+
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+index c2fca6c57..642e19fe6 100644
+--- a/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
++++ b/drivers/gpu/drm/tests/drm_hdmi_state_helper_test.c
+@@ -4,7 +4,9 @@
+  * Kunit test for drm_hdmi_state_helper functions
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/i2c.h>
++#include <linux/ktime.h>
+ #include <linux/workqueue.h>
+ 
+ #include <drm/drm_atomic.h>
+@@ -56,6 +58,11 @@ struct drm_atomic_helper_connector_hdmi_priv {
+ 	unsigned int scrambler_enable_count;
+ 	unsigned int scrambler_disable_count;
+ 	int scrambler_enable_ret;
++
++	unsigned int frl_configure_count;
++	unsigned int frl_tx_stop_count;
++	unsigned int frl_fallback_count;
++	int frl_configure_ret;
+ };
+ 
+ #define connector_to_priv(c) \
+@@ -6219,6 +6226,195 @@ static struct kunit_suite drm_atomic_helper_connector_hdmi_vrr_test_suite = {
+ 	.test_cases	= drm_atomic_helper_connector_hdmi_vrr_tests,
+ };
+ 
++/*
++ * GameCloud: what happens around HDMI 2.1 FRL link training, rather than in it:
++ * stopping it half way, and hotplug events while the link runs.
++ */
++static int count_frl_configure(struct drm_connector *connector,
++			       u8 rate_per_lane, u8 lanes)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv = connector_to_priv(connector);
++
++	priv->frl_configure_count++;
++
++	return priv->frl_configure_ret;
++}
++
++static int count_frl_tx_stop(struct drm_connector *connector)
++{
++	connector_to_priv(connector)->frl_tx_stop_count++;
++
++	return 0;
++}
++
++static int count_frl_fallback_tmds(struct drm_connector *connector)
++{
++	connector_to_priv(connector)->frl_fallback_count++;
++
++	return 0;
++}
++
++/* Starts training at 12 Gbps x 4 lanes against the fake sink */
++static struct drm_atomic_helper_connector_hdmi_priv *
++frl_link_test_start(struct kunit *test, bool sink_ready, int configure_ret)
++{
++	struct drm_connector_hdmi_funcs hdmi_funcs = accept_frl_connector_hdmi_funcs;
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++	struct drm_connector_state *conn_state;
++
++	hdmi_funcs.frl_configure = count_frl_configure;
++	hdmi_funcs.frl_tx_stop = count_frl_tx_stop;
++	hdmi_funcs.frl_fallback_tmds = count_frl_fallback_tmds;
++
++	priv = drm_kunit_helper_connector_hdmi_init_with_scdc(test, &hdmi_funcs,
++				test_edid_hdmi_4k_rgb_yuv420_dc_max_600mhz_frl_48gbps);
++	KUNIT_ASSERT_NOT_NULL(test, priv);
++
++	conn_state = kunit_kzalloc(test, sizeof(*conn_state), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, conn_state);
++
++	conn_state->hdmi.tmds_char_rate = 1188000000;
++	conn_state->hdmi.frl_rate_per_lane = 12;
++	conn_state->hdmi.frl_lanes = 4;
++
++	priv->frl_configure_ret = configure_ret;
++	priv->scdc_regs[SCDC_STATUS_FLAGS_0] = sink_ready ? SCDC_FLT_READY : 0;
++
++	KUNIT_ASSERT_EQ(test, drm_connector_hdmi_enable_frl(&priv->connector, conn_state), 0);
++
++	return priv;
++}
++
++/* Disabling must be quick, and silent: no PHY change, no TMDS, no stale rate */
++static void frl_link_test_stop(struct kunit *test,
++			       struct drm_atomic_helper_connector_hdmi_priv *priv)
++{
++	unsigned int configured = priv->frl_configure_count;
++	ktime_t start = ktime_get();
++
++	KUNIT_EXPECT_EQ(test, drm_connector_hdmi_disable_frl(&priv->connector), 0);
++
++	KUNIT_EXPECT_LT(test, ktime_ms_delta(ktime_get(), start), 700);
++	KUNIT_EXPECT_EQ(test, priv->frl_configure_count, configured);
++	KUNIT_EXPECT_EQ(test, priv->frl_fallback_count, 0);
++	KUNIT_EXPECT_EQ(test, priv->scdc_regs[SCDC_CONFIG_1] & SCDC_FRL_RATE_MASK, 0);
++	KUNIT_EXPECT_FALSE(test, priv->connector.hdmi.frl_enabled);
++	KUNIT_EXPECT_FALSE(test, priv->connector.hdmi.frl_rate_pending);
++}
++
++/* Test stopping while the sink hasn't said it is ready for training yet. */
++static void drm_test_hdmi_frl_stop_before_sink_ready(struct kunit *test)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++
++	priv = frl_link_test_start(test, false, 0);
++	msleep(60);
++	KUNIT_EXPECT_TRUE(test, READ_ONCE(priv->connector.hdmi.frl_rate_pending));
++	KUNIT_EXPECT_EQ(test, READ_ONCE(priv->frl_configure_count), 0);
++
++	frl_link_test_stop(test, priv);
++}
++
++/* Test stopping while the sink is being trained. */
++static void drm_test_hdmi_frl_stop_while_training(struct kunit *test)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++
++	priv = frl_link_test_start(test, true, 0);
++	msleep(60);
++	KUNIT_EXPECT_FALSE(test, READ_ONCE(priv->connector.hdmi.frl_rate_pending));
++	KUNIT_EXPECT_EQ(test, READ_ONCE(priv->frl_configure_count), 1);
++	KUNIT_EXPECT_NE(test, priv->scdc_regs[SCDC_CONFIG_1] & SCDC_FRL_RATE_MASK, 0);
++
++	frl_link_test_stop(test, priv);
++}
++
++/* Test that a link that really fails still takes the failure path, once. */
++static void drm_test_hdmi_frl_failure_is_not_a_stop(struct kunit *test)
++{
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++
++	priv = frl_link_test_start(test, true, -EIO);
++	flush_delayed_work(&priv->connector.hdmi.scdc_work);
++
++	KUNIT_EXPECT_EQ(test, priv->frl_configure_count, 1);
++	KUNIT_EXPECT_EQ(test, priv->frl_fallback_count, 1);
++	/* A replug has to see the zero rate, to give training another go */
++	KUNIT_EXPECT_FALSE(test, priv->connector.hdmi.frl_rate_pending);
++
++	drm_connector_hdmi_disable_frl(&priv->connector);
++	KUNIT_EXPECT_EQ(test, priv->frl_fallback_count, 1);
++}
++
++struct drm_hdmi_frl_hotplug_test {
++	const char *desc;
++	u8 frl_config;
++	bool pending;
++	int xfer_err;
++	int expected_ret;
++	bool expected_reset;
++};
++
++static const struct drm_hdmi_frl_hotplug_test drm_hdmi_frl_hotplug_params[] = {
++	{ .desc = "link kept", .frl_config = 6 },
++	{ .desc = "sink reset", .expected_reset = true },
++	{ .desc = "rate not written yet", .pending = true },
++	{ .desc = "ddc error", .xfer_err = -EIO, .expected_ret = -EIO },
++};
++
++static void drm_hdmi_frl_hotplug_desc(const struct drm_hdmi_frl_hotplug_test *t,
++				      char *desc)
++{
++	strscpy(desc, t->desc, KUNIT_PARAM_DESC_SIZE);
++}
++
++KUNIT_ARRAY_PARAM(drm_hdmi_frl_hotplug, drm_hdmi_frl_hotplug_params,
++		  drm_hdmi_frl_hotplug_desc);
++
++/* Test that a hotplug event only restarts an FRL link that the sink has lost. */
++static void drm_test_hdmi_frl_hotplug(struct kunit *test)
++{
++	const struct drm_hdmi_frl_hotplug_test *params = test->param_value;
++	struct drm_atomic_helper_connector_hdmi_priv *priv;
++	struct drm_modeset_acquire_ctx ctx;
++	int ret;
++
++	priv = sync_scdc_test_init(test, &scdc_connector_hdmi_funcs, 97, &ctx);
++
++	priv->connector.hdmi.frl_enabled = true;
++	priv->connector.hdmi.frl_rate_pending = params->pending;
++	priv->scdc_regs[SCDC_CONFIG_1] = params->frl_config;
++	priv->scdc_xfer_err = params->xfer_err;
++
++retry:
++	ret = drm_connector_hdmi_sync_scdc(&priv->connector, true, &ctx);
++	if (ret == -EDEADLK) {
++		ret = drm_modeset_backoff(&ctx);
++		if (!ret)
++			goto retry;
++	}
++	KUNIT_EXPECT_EQ(test, ret, params->expected_ret);
++	KUNIT_EXPECT_EQ(test, priv->encoder_enable_count,
++			params->expected_reset ? 2 : 1);
++
++	priv->connector.hdmi.frl_enabled = false;
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++}
++
++static struct kunit_case drm_atomic_helper_connector_hdmi_frl_link_tests[] = {
++	KUNIT_CASE(drm_test_hdmi_frl_stop_before_sink_ready),
++	KUNIT_CASE(drm_test_hdmi_frl_stop_while_training),
++	KUNIT_CASE(drm_test_hdmi_frl_failure_is_not_a_stop),
++	KUNIT_CASE_PARAM(drm_test_hdmi_frl_hotplug, drm_hdmi_frl_hotplug_gen_params),
++	{ }
++};
++
++static struct kunit_suite drm_atomic_helper_connector_hdmi_frl_link_test_suite = {
++	.name		= "drm_atomic_helper_connector_hdmi_frl_link",
++	.test_cases	= drm_atomic_helper_connector_hdmi_frl_link_tests,
++};
++
+ kunit_test_suites(
+ 	&drm_atomic_helper_connector_hdmi_check_test_suite,
+ 	&drm_atomic_helper_connector_hdmi_reset_test_suite,
+@@ -6227,6 +6423,7 @@ kunit_test_suites(
+ 	&drm_atomic_helper_connector_hdmi_scrambling_test_suite,
+ 	&drm_atomic_helper_connector_hdmi_sync_scdc_test_suite,
+ 	&drm_atomic_helper_connector_hdmi_vrr_test_suite,
++	&drm_atomic_helper_connector_hdmi_frl_link_test_suite,
+ );
+ 
+ MODULE_AUTHOR("Maxime Ripard <mripard@kernel.org>");

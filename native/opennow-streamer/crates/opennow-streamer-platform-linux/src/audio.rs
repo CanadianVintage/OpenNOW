@@ -26,6 +26,12 @@ const SND_PCM_NONBLOCK: c_int = 1;
 const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const PIPEWIRE_RESTART_INTERVAL: Duration = Duration::from_secs(5);
 const PIPEWIRE_LEAD_MS: usize = 40;
+// pw-cat empties its pipe at playback speed, so whatever a burst leaves in there is delay for
+// the rest of the session. Past this much, new audio is dropped until only the lead is left.
+const PIPEWIRE_BACKLOG_MS: usize = 2 * PIPEWIRE_LEAD_MS;
+// The pipe has to hold the backlog limit and one more packet. The usual 64 KiB is only 42 ms of
+// 7.1 audio, which would block every write long before the limit is reached.
+const PIPEWIRE_PIPE_MS: usize = PIPEWIRE_BACKLOG_MS + OPUS_MAX_FRAME_MS;
 const PIPEWIRE_NODE_LATENCY: &str = "10ms";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -837,6 +843,11 @@ struct PipeWireSink {
     muted: Arc<std::sync::atomic::AtomicBool>,
     silence: Vec<u8>,
     lead: Vec<f32>,
+    /// Samples in the pipe past which new audio is dropped.
+    backlog_limit: usize,
+    /// Set while audio is being dropped to work the backlog off.
+    draining_since: Option<Instant>,
+    pipe_bytes: usize,
     channels: usize,
     command: Command,
     process: Option<PipeWireProcess>,
@@ -900,10 +911,17 @@ impl PipeWireSink {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let process = PipeWireProcess::spawn(&mut command)?;
+        let samples =
+            |ms: usize| config.sample_rate as usize * config.channels as usize * ms / 1000;
+        let pipe_bytes = samples(PIPEWIRE_PIPE_MS) * mem::size_of::<f32>();
+        process.widen_pipe(pipe_bytes);
         Ok(Self {
             command,
             process: Some(process),
             last_restart: None,
+            backlog_limit: samples(PIPEWIRE_BACKLOG_MS),
+            draining_since: None,
+            pipe_bytes,
             muted: Arc::clone(&config.muted),
             silence: vec![
                 0;
@@ -955,6 +973,17 @@ impl PipeWireProcess {
         }
         Ok(process)
     }
+
+    /// Best effort: the system may cap pipe sizes, and playback works with a smaller one.
+    fn widen_pipe(&self, bytes: usize) {
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(&self.stdin);
+        let bytes = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+        unsafe {
+            if libc::fcntl(descriptor, libc::F_GETPIPE_SZ) < bytes {
+                libc::fcntl(descriptor, libc::F_SETPIPE_SZ, bytes);
+            }
+        }
+    }
 }
 
 impl AudioSink for PipeWireSink {
@@ -998,6 +1027,21 @@ impl AudioSink for PipeWireSink {
                 cancelled,
             )?;
         }
+        let keep = match self.draining_since {
+            Some(_) => self.lead.len(),
+            None => self.backlog_limit,
+        };
+        if queued_samples > keep {
+            let since = *self.draining_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= AUDIO_WRITE_TIMEOUT {
+                return Err(Error::DeviceLost {
+                    subsystem: Subsystem::PipeWire,
+                    reason: "pw-cat stopped reading its input".to_owned(),
+                });
+            }
+            return Ok(());
+        }
+        self.draining_since = None;
         write_pipewire_pcm(
             &mut process.stdin,
             pcm,
@@ -1019,7 +1063,10 @@ impl AudioSink for PipeWireSink {
             ));
         }
         self.last_restart = Some(Instant::now());
-        self.process = Some(PipeWireProcess::spawn(&mut self.command)?);
+        let process = PipeWireProcess::spawn(&mut self.command)?;
+        process.widen_pipe(self.pipe_bytes);
+        self.process = Some(process);
+        self.draining_since = None;
         Ok(true)
     }
 }
@@ -1134,6 +1181,9 @@ mod tests {
             muted: AudioConfig::default().muted,
             silence: vec![0; 46_080],
             lead: Vec::new(),
+            backlog_limit: usize::MAX,
+            draining_since: None,
+            pipe_bytes: 4096,
             channels: 2,
         }
     }
@@ -1914,19 +1964,67 @@ mod tests {
         );
     }
 
+    fn queued(sink: &PipeWireSink) -> usize {
+        let mut bytes: c_int = 0;
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(&sink.process.as_ref().unwrap().stdin);
+        assert_eq!(
+            unsafe { libc::ioctl(descriptor, libc::FIONREAD, &mut bytes) },
+            0
+        );
+        bytes as usize / mem::size_of::<f32>()
+    }
+
+    #[test]
+    fn a_pipewire_backlog_is_worked_off_and_playback_resumes() {
+        // The reader takes 24 samples after a moment, as pw-cat would by playing them.
+        let mut sink = pipewire_test_sink("sleep 0.15; head -c 96 >/dev/null; sleep 5");
+        sink.lead = vec![0.0; 16];
+        sink.backlog_limit = 32;
+        sink.write(&[0.25; 24], &|| false).expect("lead and PCM");
+        assert_eq!(queued(&sink), 40);
+        let start = Instant::now();
+        sink.write(&[0.25; 4], &|| false).expect("over the limit");
+        assert_eq!(queued(&sink), 40, "audio over the limit is dropped");
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "without waiting"
+        );
+        while queued(&sink) == 40 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(queued(&sink), 16);
+        sink.write(&[0.25; 4], &|| false).expect("back at the lead");
+        assert_eq!(queued(&sink), 20);
+    }
+
+    #[test]
+    fn a_pipewire_backlog_that_never_shrinks_is_a_lost_output() {
+        let mut sink = pipewire_test_sink("sleep 5");
+        sink.lead = vec![0.0; 16];
+        sink.backlog_limit = 32;
+        sink.write(&[0.25; 24], &|| false).expect("lead and PCM");
+        sink.write(&[0.25; 4], &|| false).expect("over the limit");
+        std::thread::sleep(AUDIO_WRITE_TIMEOUT);
+        assert!(matches!(
+            sink.write(&[0.25; 4], &|| false),
+            Err(Error::DeviceLost { .. })
+        ));
+    }
+
+    #[test]
+    fn the_pipewire_pipe_holds_the_backlog_limit_of_surround_audio() {
+        let sink = pipewire_test_sink("sleep 5");
+        let process = sink.process.as_ref().unwrap();
+        let bytes = 48 * 8 * PIPEWIRE_PIPE_MS * mem::size_of::<f32>();
+        process.widen_pipe(bytes);
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(&process.stdin);
+        assert!(unsafe { libc::fcntl(descriptor, libc::F_GETPIPE_SZ) } as usize >= bytes);
+    }
+
     #[test]
     fn pipewire_output_keeps_a_lead_ahead_of_the_reader() {
         let mut sink = pipewire_test_sink("sleep 5");
         sink.lead = vec![0.0; 16];
-        let queued = |sink: &PipeWireSink| {
-            let mut bytes: c_int = 0;
-            let descriptor = std::os::fd::AsRawFd::as_raw_fd(&sink.process.as_ref().unwrap().stdin);
-            assert_eq!(
-                unsafe { libc::ioctl(descriptor, libc::FIONREAD, &mut bytes) },
-                0
-            );
-            bytes as usize / mem::size_of::<f32>()
-        };
         sink.write(&[0.25; 4], &|| false).expect("first PCM");
         assert_eq!(queued(&sink), 20);
         sink.write(&[0.25; 4], &|| false)

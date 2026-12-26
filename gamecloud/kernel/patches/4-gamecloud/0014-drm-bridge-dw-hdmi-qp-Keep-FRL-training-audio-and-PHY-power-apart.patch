@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 01:48:41 +0000
+Subject: [PATCH] drm/bridge: dw-hdmi-qp: Keep FRL training, audio and PHY
+ power apart
+
+---
+ drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c | 148 ++++++++++++++-----
+ 1 file changed, 113 insertions(+), 35 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
+index aef786910..0cd96e1fa 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
+@@ -82,9 +82,17 @@ struct dw_hdmi_qp {
+ 	struct regmap *regm;
+ 	int main_irq;
+ 
+-	/* Guards curr_conn between atomic hooks and HPD/FRL readers */
++	/*
++	 * Guards the fields below. The atomic hooks, FRL link training, HDMI
++	 * audio and hotplug all run in contexts of their own.
++	 *
++	 * Audio registers may only be accessed with this held and
++	 * dw_hdmi_qp_audio_allowed() true: with the PHY off, the access never
++	 * completes and takes the whole system down.
++	 */
+ 	struct mutex mutex;
+ 	struct drm_connector *curr_conn;
++	bool phy_on;
+ 
+ 	unsigned long long tmds_char_rate;
+ 	u8 frl_rate_per_lane;
+@@ -265,12 +273,54 @@ static void dw_hdmi_qp_set_sample_rate(struct dw_hdmi_qp *hdmi, unsigned long lo
+ 	dw_hdmi_qp_set_cts_n(hdmi, cts, n);
+ }
+ 
++/*
++ * PHY power is reference counted by the PHY core, so an "off" without its "on"
++ * (e.g. after a failed one) would leave the count wrong for good. Keep track
++ * of what we asked for, which makes both calls safe to repeat.
++ */
++static int dw_hdmi_qp_phy_power_on(struct dw_hdmi_qp *hdmi)
++{
++	int ret;
++
++	lockdep_assert_held(&hdmi->mutex);
++
++	if (hdmi->phy_on)
++		return 0;
++
++	ret = hdmi->phy.ops->init(hdmi, hdmi->phy.data);
++	if (!ret)
++		hdmi->phy_on = true;
++
++	return ret;
++}
++
++static void dw_hdmi_qp_phy_power_off(struct dw_hdmi_qp *hdmi)
++{
++	lockdep_assert_held(&hdmi->mutex);
++
++	if (!hdmi->phy_on)
++		return;
++
++	hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
++	hdmi->phy_on = false;
++}
++
++/* tmds_char_rate is only set while an HDMI (not DVI) mode is running */
++static bool dw_hdmi_qp_audio_allowed(struct dw_hdmi_qp *hdmi)
++{
++	lockdep_assert_held(&hdmi->mutex);
++
++	return hdmi->phy_on && hdmi->tmds_char_rate;
++}
++
+ static int dw_hdmi_qp_audio_enable(struct drm_bridge *bridge,
+ 				   struct drm_connector *connector)
+ {
+ 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
+ 
+-	if (!hdmi->tmds_char_rate)
++	guard(mutex)(&hdmi->mutex);
++
++	if (!dw_hdmi_qp_audio_allowed(hdmi))
+ 		return -EOPNOTSUPP;
+ 
+ 	dw_hdmi_qp_mod(hdmi, 0, AVP_DATAPATH_PACKET_AUDIO_SWDISABLE, GLOBAL_SWDISABLE);
+@@ -286,17 +336,6 @@ static int dw_hdmi_qp_audio_prepare(struct drm_bridge *bridge,
+ 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
+ 	bool ref2stream = false;
+ 
+-	/*
+-	 * Silently return if tmds_char_rate is not set.
+-	 *
+-	 * Writing audio registers requires that the clock of the Video Port currently in
+-	 * use by the VOP (dclk_vp<id>) is enabled.
+-	 * That clock is guaranteed to be enabled when hdmi->tmds_char_rate is set, so we
+-	 * only configure audio when it is set.
+-	 */
+-	if (!hdmi->tmds_char_rate)
+-		return -EOPNOTSUPP;
+-
+ 	if (fmt->bit_clk_provider | fmt->frame_clk_provider) {
+ 		dev_err(hdmi->dev, "unsupported clock settings\n");
+ 		return -EINVAL;
+@@ -305,12 +344,24 @@ static int dw_hdmi_qp_audio_prepare(struct drm_bridge *bridge,
+ 	if (fmt->bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE)
+ 		ref2stream = true;
+ 
+-	dw_hdmi_qp_set_audio_interface(hdmi, fmt, hparms);
+-	dw_hdmi_qp_set_sample_rate(hdmi, hdmi->tmds_char_rate, hparms->sample_rate);
+-	dw_hdmi_qp_set_channel_status(hdmi, hparms->iec.status, ref2stream);
+-	drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector, &hparms->cea);
++	/*
++	 * Writing audio registers requires that the clock of the Video Port currently in
++	 * use by the VOP (dclk_vp<id>) is enabled.
++	 * That clock is guaranteed to be enabled when hdmi->tmds_char_rate is set, so we
++	 * only configure audio when it is set.
++	 */
++	scoped_guard(mutex, &hdmi->mutex) {
++		if (!dw_hdmi_qp_audio_allowed(hdmi))
++			return -EOPNOTSUPP;
+ 
+-	return 0;
++		dw_hdmi_qp_set_audio_interface(hdmi, fmt, hparms);
++		dw_hdmi_qp_set_sample_rate(hdmi, hdmi->tmds_char_rate, hparms->sample_rate);
++		dw_hdmi_qp_set_channel_status(hdmi, hparms->iec.status, ref2stream);
++	}
++
++	/* Takes the mutex again, through the audio InfoFrame hooks below */
++	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector,
++								       &hparms->cea);
+ }
+ 
+ static void dw_hdmi_qp_audio_disable_regs(struct dw_hdmi_qp *hdmi)
+@@ -339,7 +390,9 @@ static void dw_hdmi_qp_audio_disable(struct drm_bridge *bridge,
+ 
+ 	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
+ 
+-	if (hdmi->tmds_char_rate)
++	guard(mutex)(&hdmi->mutex);
++
++	if (dw_hdmi_qp_audio_allowed(hdmi))
+ 		dw_hdmi_qp_audio_disable_regs(hdmi);
+ }
+ 
+@@ -649,10 +702,6 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
+ 		crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+ 		mode = &crtc_state->mode;
+ 
+-		hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
+-		hdmi->frl_rate_per_lane = conn_state->hdmi.frl_rate_per_lane;
+-		hdmi->frl_lanes = conn_state->hdmi.frl_lanes;
+-
+ 		ret = drm_connector_hdmi_enable_scrambling(connector, conn_state);
+ 		if (ret)
+ 			dev_warn(hdmi->dev, "Failed to enable scrambling: %d\n", ret);
+@@ -670,10 +719,17 @@ static void dw_hdmi_qp_bridge_atomic_enable(struct drm_bridge *bridge,
+ 	}
+ 
+ 	drm_connector_get(connector);
+-	scoped_guard(mutex, &hdmi->mutex)
++	scoped_guard(mutex, &hdmi->mutex) {
+ 		hdmi->curr_conn = connector;
+ 
+-	ret = hdmi->phy.ops->init(hdmi, hdmi->phy.data);
++		ret = dw_hdmi_qp_phy_power_on(hdmi);
++
++		if (connector->display_info.is_hdmi) {
++			hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
++			hdmi->frl_rate_per_lane = conn_state->hdmi.frl_rate_per_lane;
++			hdmi->frl_lanes = conn_state->hdmi.frl_lanes;
++		}
++	}
+ 	if (ret)
+ 		dev_warn(hdmi->dev, "Failed to enable PHY: %d\n", ret);
+ 
+@@ -697,6 +753,15 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 	struct drm_connector *connector;
+ 
++	connector = drm_atomic_get_old_connector_for_encoder(state, bridge->encoder);
++
++	/*
++	 * Link training goes first: it turns the transmitter on and power
++	 * cycles the PHY by itself, so nothing below is safe while it runs.
++	 * It takes the mutex, hence don't hold that here.
++	 */
++	drm_connector_hdmi_disable_frl(connector);
++
+ 	dw_hdmi_qp_tx_disable(hdmi);
+ 	dw_hdmi_qp_mod(hdmi, 0, PKTSCHED_EMP_VTEM_TX_EN, PKTSCHED_PKT_EN);
+ 
+@@ -705,16 +770,16 @@ static void dw_hdmi_qp_bridge_atomic_disable(struct drm_bridge *bridge,
+ 			drm_connector_put(hdmi->curr_conn);
+ 			hdmi->curr_conn = NULL;
+ 		}
+-	}
+ 
+-	hdmi->tmds_char_rate = 0;
+-	hdmi->frl_rate_per_lane = 0;
++		hdmi->tmds_char_rate = 0;
++		hdmi->frl_rate_per_lane = 0;
++		hdmi->frl_lanes = 0;
++	}
+ 
+-	connector = drm_atomic_get_old_connector_for_encoder(state, bridge->encoder);
+ 	drm_connector_hdmi_disable_scrambling(connector);
+-	drm_connector_hdmi_disable_frl(connector);
+ 
+-	hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
++	scoped_guard(mutex, &hdmi->mutex)
++		dw_hdmi_qp_phy_power_off(hdmi);
+ }
+ 
+ static enum drm_connector_status
+@@ -754,19 +819,25 @@ static int dw_hdmi_qp_bridge_frl_configure(struct drm_bridge *bridge,
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 	int ret;
+ 
+-	if (hdmi->frl_rate_per_lane == rate_per_lane && hdmi->frl_lanes == lanes)
++	/* Keeps audio away from the registers while the PHY is power cycled */
++	guard(mutex)(&hdmi->mutex);
++
++	if (hdmi->phy_on && hdmi->frl_rate_per_lane == rate_per_lane &&
++	    hdmi->frl_lanes == lanes)
+ 		goto link_config;
+ 
+-	hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
++	dw_hdmi_qp_phy_power_off(hdmi);
+ 
+ 	ret = hdmi->phy.ops->set_frl_rate(hdmi, hdmi->phy.data, rate_per_lane,
+ 					  lanes);
+ 	if (ret) {
+ 		dev_err(hdmi->dev, "Failed to set PHY FRL rate: %d\n", ret);
++		/* Training gives up, but its cleanup still needs the registers */
++		dw_hdmi_qp_phy_power_on(hdmi);
+ 		return ret;
+ 	}
+ 
+-	ret = hdmi->phy.ops->init(hdmi, hdmi->phy.data);
++	ret = dw_hdmi_qp_phy_power_on(hdmi);
+ 	if (ret) {
+ 		dev_err(hdmi->dev, "Failed to re-init PHY for FRL: %d\n", ret);
+ 		return ret;
+@@ -909,7 +980,9 @@ static int dw_hdmi_qp_bridge_clear_audio_infoframe(struct drm_bridge *bridge)
+ {
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 
+-	if (hdmi->tmds_char_rate)
++	guard(mutex)(&hdmi->mutex);
++
++	if (dw_hdmi_qp_audio_allowed(hdmi))
+ 		dw_hdmi_qp_mod(hdmi, 0,
+ 			       PKTSCHED_ACR_TX_EN | PKTSCHED_AMD_TX_EN |
+ 			       PKTSCHED_AUDS_TX_EN | PKTSCHED_AUDI_TX_EN,
+@@ -1012,6 +1085,11 @@ static int dw_hdmi_qp_bridge_write_audio_infoframe(struct drm_bridge *bridge,
+ {
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 
++	guard(mutex)(&hdmi->mutex);
++
++	if (!dw_hdmi_qp_audio_allowed(hdmi))
++		return -EOPNOTSUPP;
++
+ 	dw_hdmi_qp_mod(hdmi, 0,
+ 		       PKTSCHED_ACR_TX_EN | PKTSCHED_AMD_TX_EN |
+ 		       PKTSCHED_AUDS_TX_EN | PKTSCHED_AUDI_TX_EN,

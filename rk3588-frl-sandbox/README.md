@@ -109,7 +109,7 @@ pull requests that touch this folder or `gamecloud/kernel/`, or by hand from
 the Actions tab:
 
 - **KUnit tests in QEMU** (`gamecloud/kernel/kunit/kunit.sh`): applies the
-  GameCloud patches plus the test-only ones and runs the DRM test suites (804 tests) on
+  GameCloud patches plus the test-only ones and runs the DRM test suites (811 tests) on
   an emulated arm64 machine. This checks the logic, not the HDMI signal.
 - **Kernel** (`gamecloud/kernel/build.sh` with `config/beta.config`): plain
   Linux, no Armbian build framework. The artifact is `gamecloud-kernel-beta`.
@@ -126,7 +126,7 @@ the Actions tab:
 To run the tests locally:
 
 ```sh
-git clone --depth 1 --branch v7.4-rc5 https://github.com/torvalds/linux
+git clone --depth 1 --branch v7.4 https://github.com/torvalds/linux
 bash gamecloud/kernel/kunit/kunit.sh linux
 ```
 

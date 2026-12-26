@@ -130,6 +130,22 @@ pub(super) fn negotiated_announce(
         }
     }
     let result = forward_server_features(&result, describe);
+    let corrections = super::stream_tuning::corrections(&result, describe);
+    if !corrections.is_empty() {
+        opennow_streamer_protocol::log::log_line(
+            "INFO",
+            "transport",
+            &format!(
+                "stream-tuning set=[{}]",
+                corrections
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        );
+    }
+    let result = set_session_attributes(&result, corrections);
     handoff["framePacingFeedbackMode"] =
         json!(super::video_qos_offers(describe).pacing_feedback_mode(&result)?);
     let mut estimator = serde_json::Map::new();

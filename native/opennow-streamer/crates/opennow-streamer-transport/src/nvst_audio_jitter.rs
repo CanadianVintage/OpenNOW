@@ -111,7 +111,20 @@ impl AudioJitterBuffer {
             self.stats.underflows += 1;
             self.target_ms = (self.target_ms + UNDERFLOW_INCREASE_MS).min(MAX_TARGET_MS);
         }
-        self.late_burst = late;
+        // One late packet is jitter, and a longer target absorbs the next one. A second in a row
+        // means that the schedule itself is behind, because the sender's clock is slow or
+        // delivery paused, and every packet from here on would play the moment it arrives.
+        // Start a new schedule from this packet, unless newer audio already waits on the old one.
+        let reschedule =
+            late && self.late_burst
+                && self.packets.back().is_none_or(|newest| {
+                    timestamp.wrapping_sub(newest.header.timestamp) as i32 >= 0
+                });
+        if reschedule {
+            self.anchor = Some((ssrc, timestamp, now));
+            self.stats.playout_resyncs += 1;
+        }
+        self.late_burst = late && !reschedule;
         if self.deadline(timestamp).saturating_duration_since(now)
             > Duration::from_millis(self.target_ms + MAX_TARGET_MS)
         {
@@ -192,6 +205,85 @@ mod tests {
             payload: Arc::from([sequence as u8]),
             received_at_us: 1234,
         }
+    }
+
+    /// Feeds 5 ms packets that arrive at the given times and returns what plays on arrival.
+    fn arrive(
+        buffer: &mut AudioJitterBuffer,
+        arrivals: impl Iterator<Item = (u64, Instant)>,
+    ) -> Vec<u16> {
+        let mut played = Vec::new();
+        for (index, now) in arrivals {
+            buffer.push(packet(index as u16, (index * 240) as u32), now);
+            while let Some(frame) = buffer.pop(now) {
+                played.push(frame.header.sequence_number);
+            }
+        }
+        played
+    }
+
+    #[test]
+    fn a_delivery_pause_gets_its_reserve_back() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        let at = |index: u64| {
+            let pause = if index >= 50 { 400 } else { 0 };
+            (index, origin + Duration::from_millis(index * 5 + pause))
+        };
+        arrive(&mut buffer, (0..52).map(at));
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+        // Packet 51 starts the new schedule and waits out the reserve instead of playing.
+        let (_, restarted) = at(51);
+        let reserve = Duration::from_millis(buffer.target_ms);
+        assert!(
+            buffer
+                .pop(restarted + reserve - Duration::from_millis(1))
+                .is_none()
+        );
+        assert_eq!(
+            buffer
+                .pop(restarted + reserve)
+                .unwrap()
+                .header
+                .sequence_number,
+            51
+        );
+        // Jitter inside the reserve no longer counts as late.
+        let underflows = buffer.stats.underflows;
+        arrive(&mut buffer, (52..80).map(at));
+        assert_eq!(buffer.stats.underflows, underflows);
+        assert_eq!(buffer.stats.playout_resyncs, 1);
+        assert_eq!(buffer.stats.overflow, 0);
+    }
+
+    #[test]
+    fn a_slow_sender_clock_never_drops_or_reorders_audio() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        // 1% slow: the lateness passes the largest target after about four seconds.
+        let played = arrive(
+            &mut buffer,
+            (0..6_000).map(|index| (index, origin + Duration::from_micros(index * 5_050))),
+        );
+        assert!(played.iter().copied().eq(0..played.len() as u16));
+        assert!(buffer.stats.playout_resyncs >= 1);
+        assert_eq!(buffer.stats.overflow + buffer.stats.stale, 0);
+        assert!(buffer.packets.len() <= MAX_PACKETS);
+    }
+
+    #[test]
+    fn one_late_packet_keeps_the_schedule() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        arrive(
+            &mut buffer,
+            (0..40).map(|index| {
+                let delay = if index == 20 { 60 } else { 0 };
+                (index, origin + Duration::from_millis(index * 5 + delay))
+            }),
+        );
+        assert_eq!(buffer.stats.underflows, 1);
+        assert_eq!(buffer.stats.playout_resyncs, 0);
     }
 
     #[test]

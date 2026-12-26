@@ -18,12 +18,21 @@ on:
       - "native/**"
   pull_request:
     branches: [main]
+  # The image workflows call this to build the app that goes into their image.
+  workflow_call:
+    inputs:
+      stable:
+        description: Build the app version Stable is locked to, not the commit being tested
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: rk3588-arm64-${{ github.ref }}
+  # In a call, github.workflow is the caller, so calls don't cancel this
+  # workflow's own run.
+  group: rk3588-arm64-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -37,6 +46,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Stable's locked app version. It is written here, and not passed in,
+          # so that no caller can choose what gets built. Move it once a newer
+          # version has worked on the board with Beta.
+          ref: ${{ inputs.stable && '73312378d6cfb5fb9024dc5a26fddce3914b82be' || '' }}
           persist-credentials: false
 
       - name: Check runner architecture

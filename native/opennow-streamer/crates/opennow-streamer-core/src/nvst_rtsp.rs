@@ -25,6 +25,8 @@ use crate::{StartupToken, signaling_io};
 mod color;
 #[path = "nvst_rtsp_negotiation.rs"]
 mod negotiation;
+#[path = "nvst_rtsp_stream_tuning.rs"]
+mod stream_tuning;
 #[path = "nvst_rtsp_transport_diagnostics.rs"]
 mod transport_diagnostics;
 use color::announce_color_lines;

@@ -15,10 +15,8 @@ board yet.
 Our own Linux kernel for one board, built straight from Linux's source with
 no distribution build framework.
 
-- **Linux 7.4** (`kernel/SOURCES`). 7.4-rc5 for now, moving to the final
-  7.4 when it is released. Moving to **7.5** will be a new GameCloud
-  release, installed on the board only after testing; most backports below
-  go away then.
+- **Linux 7.4** (`kernel/SOURCES`), the final release. Moving to 7.5 is a new
+  GameCloud release.
 - **From an empty configuration**: `make allnoconfig` plus
   `kernel/config/gamecloud.config`, which is the stage 0 keep list and the
   basics every system needs. After configuring, `check-config.sh` fails the
@@ -38,10 +36,10 @@ build.
 
 | Folder | Count | What |
 | --- | --- | --- |
-| `1-armbian/` | 41 + 1 | Armbian's RK3588 fixes the audit kept (watchdog across sleep, audio DMA, USB resume, decoder power, SD card, RTL8125 LEDs, ...). |
+| `1-armbian/` | 33 + 1 | Armbian's RK3588 fixes the audit kept (audio DMA, USB resume, decoder power, SD card, RTL8125 LEDs, ...). |
 | `2-backports/` | 55 + 2 | Newer graphics-tree commits the HDMI work needs. All are in Linux 7.5. |
 | `3-collabora/` | 35 + 13 | Collabora's HDMI 2.1 FRL series. |
-| `4-gamecloud/` | 10 | Ours: FRL-only and 10-bit policies, HDR colour space, VRR (VTEM + VOP2 front-porch stretch), the PHY colour-depth flicker fix, and a new one-line fix so HDMI audio's codec is built. |
+| `4-gamecloud/` | 12 | Ours: FRL-only and 10-bit policies, HDR colour space, VRR (VTEM + VOP2 front-porch stretch), the PHY colour-depth flicker fix, and a new one-line fix so HDMI audio's codec is built, and two that keep a healthy FRL link through a hotplug and stop it cleanly. |
 
 The "+ N" patches weren't on the keep list but are needed so the kept ones
 apply cleanly: 14 only change kernel self-tests (which aren't built), 1
