@@ -1,12 +1,11 @@
 # Everything the GameCloud kernel is built from, pinned. build.sh reads this
 # file and refuses to build if a download doesn't match.
 
-# Linux itself. 7.4 isn't released yet (rc5 is the newest on 2026-12-05);
-# move to the final 7.4 release when it is out. Moving to 7.5 is a new
-# GameCloud release, installed on the board only after testing.
+# Linux itself: the final 7.4 release. Moving to 7.5 is a new GameCloud
+# release, installed on the board only after testing.
 LINUX_REPO=https://github.com/torvalds/linux
-LINUX_TAG=v7.4-rc5
-LINUX_COMMIT=fe6ff8d5d675c01793b9f051d16055dd4aa75244
+LINUX_TAG=v7.4
+LINUX_COMMIT=87b69755cfd30f028f8f8822a7f1ea88036f7d88
 
 # Firmware built into the kernel (there are no modules and no /lib/firmware).
 # From linux-firmware, whose WHENCE file gives each file's licence.

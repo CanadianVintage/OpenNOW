@@ -15,10 +15,8 @@ board yet.
 Our own Linux kernel for one board, built straight from Linux's source with
 no distribution build framework.
 
-- **Linux 7.4** (`kernel/SOURCES`). 7.4-rc5 for now, moving to the final
-  7.4 when it is released. Moving to **7.5** will be a new GameCloud
-  release, installed on the board only after testing; most backports below
-  go away then.
+- **Linux 7.4** (`kernel/SOURCES`), the final release. Moving to 7.5 is a new
+  GameCloud release.
 - **From an empty configuration**: `make allnoconfig` plus
   `kernel/config/gamecloud.config`, which is the stage 0 keep list and the
   basics every system needs. After configuring, `check-config.sh` fails the
