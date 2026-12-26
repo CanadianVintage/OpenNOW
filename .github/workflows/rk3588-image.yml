@@ -2,7 +2,7 @@ name: RK3588 Stable image
 
 # Builds the Stable ready-to-flash SD card image for the Orange Pi 5 Max that
 # boots straight into OpenNOW (plus the separate vendor-kernel image).
-# The OpenNOW app is locked to one commit (the app job below). New app versions
+# The OpenNOW app is locked to one commit in rk3588-arm64.yml. New app versions
 # go to Beta first; move the lock once they have worked on the board.
 
 on:
@@ -45,7 +45,7 @@ jobs:
     name: OpenNOW app (locked)
     uses: ./.github/workflows/rk3588-arm64.yml
     with:
-      ref: 73312378d6cfb5fb9024dc5a26fddce3914b82be
+      stable: true
 
   check-tool:
     name: Test opennow-check
