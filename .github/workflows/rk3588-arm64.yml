@@ -18,12 +18,21 @@ on:
       - "native/**"
   pull_request:
     branches: [main]
+  # The image workflows call this to build the app that goes into their image.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build the app from (empty for the commit being tested)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: rk3588-arm64-${{ github.ref }}
+  # In a call, github.workflow is the caller, so calls don't cancel this
+  # workflow's own run.
+  group: rk3588-arm64-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -37,6 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Check runner architecture

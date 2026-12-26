@@ -1,8 +1,9 @@
 name: RK3588 Stable image
 
 # Builds the Stable ready-to-flash SD card image for the Orange Pi 5 Max that
-# boots straight into OpenNOW (plus the separate vendor-kernel image). It uses the OpenNOW .deb from the newest successful
-# "RK3588 ARM64 build and test" run on main.
+# boots straight into OpenNOW (plus the separate vendor-kernel image).
+# The OpenNOW app is locked to one commit (the app job below). New app versions
+# go to Beta first; move the lock once they have worked on the board.
 
 on:
   workflow_dispatch:
@@ -15,10 +16,6 @@ on:
         description: Armbian board name to build for (orangepi5-max, or orangepi5 for the Orange Pi 5)
         type: string
         default: orangepi5-max
-  workflow_run:
-    workflows: ["RK3588 ARM64 build and test"]
-    types: [completed]
-    branches: [main]
   pull_request:
     branches: [main]
     paths:
@@ -44,6 +41,12 @@ env:
   MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
 
 jobs:
+  app:
+    name: OpenNOW app (locked)
+    uses: ./.github/workflows/rk3588-arm64.yml
+    with:
+      ref: 73312378d6cfb5fb9024dc5a26fddce3914b82be
+
   check-tool:
     name: Test opennow-check
     runs-on: ubuntu-24.04
@@ -57,7 +60,6 @@ jobs:
 
   kernel:
     name: Build patched edge kernel
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
     steps:
@@ -97,7 +99,6 @@ jobs:
 
   sway:
     name: Build sway with HDR
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -129,7 +130,6 @@ jobs:
 
   mpp:
     name: Build Rockchip MPP
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -163,7 +163,7 @@ jobs:
     # edge: Armbian's mainline kernel with the HDR patch (the default image).
     # vendor: Rockchip's own kernel, which has HDMI 2.1 for 4K120.
     name: Build Orange Pi image (${{ matrix.kernel }} kernel)
-    needs: [check-tool, kernel, sway, mpp]
+    needs: [check-tool, app, kernel, sway, mpp]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:
@@ -180,32 +180,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Find the OpenNOW ARM64 build to use
-        id: build
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          if [[ -n "$TRIGGER_RUN_ID" ]]; then
-            run_id=$TRIGGER_RUN_ID
-          else
-            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rk3588-arm64.yml/runs?branch=main&status=success&per_page=1" \
-              --jq '.workflow_runs[0].id')
-            if [[ -z "$run_id" || "$run_id" == null ]]; then
-              # main has no finished build yet: fall back to the newest successful build on any branch.
-              run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rk3588-arm64.yml/runs?status=success&per_page=1" \
-                --jq '.workflow_runs[0].id')
-            fi
-          fi
-          [[ -n "$run_id" && "$run_id" != null ]] || { echo "No successful ARM64 build on main yet" >&2; exit 1; }
-          echo "Using OpenNOW build from run $run_id"
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@v4
         with:
           name: opennow-rk3588-arm64
-          run-id: ${{ steps.build.outputs.run_id }}
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/opennow
 
       - uses: actions/download-artifact@v4

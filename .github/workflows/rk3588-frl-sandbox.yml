@@ -36,6 +36,12 @@ env:
   MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
 
 jobs:
+  # Beta gets the app from the commit being built. Stable keeps its own, older
+  # one (rk3588-image.yml), so app changes are tried on Beta first.
+  app:
+    name: OpenNOW app
+    uses: ./.github/workflows/rk3588-arm64.yml
+
   kunit:
     name: KUnit tests in QEMU
     runs-on: ubuntu-24.04-arm
@@ -188,7 +194,7 @@ jobs:
 
   image:
     name: Build Beta SD card image
-    needs: [kunit, kernel, sway, mpp]
+    needs: [kunit, app, kernel, sway, mpp]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -196,22 +202,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Find the OpenNOW ARM64 build to use
-        id: build
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rk3588-arm64.yml/runs?branch=main&status=success&per_page=1" \
-            --jq '.workflow_runs[0].id')
-          [[ -n "$run_id" && "$run_id" != null ]] || { echo "No successful ARM64 build on main yet" >&2; exit 1; }
-          echo "Using OpenNOW build from run $run_id"
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@v4
         with:
           name: opennow-rk3588-arm64
-          run-id: ${{ steps.build.outputs.run_id }}
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/opennow
 
       - uses: actions/download-artifact@v4
