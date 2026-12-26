@@ -961,6 +961,8 @@ struct SharedPipeline {
     #[cfg(target_os = "linux")]
     linux_video_mid: Mutex<String>,
     #[cfg(target_os = "linux")]
+    linux_keyframe_requested_at: Mutex<Option<Instant>>,
+    #[cfg(target_os = "linux")]
     linux_codec: MediaVideoCodec,
 }
 
@@ -1149,6 +1151,8 @@ impl MediaSession {
             #[cfg(target_os = "linux")]
             linux_video_mid: Mutex::new(String::new()),
             #[cfg(target_os = "linux")]
+            linux_keyframe_requested_at: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             linux_codec: stream.codec,
         });
         let video_shared = Arc::clone(&shared);
@@ -1298,6 +1302,8 @@ impl MediaSession {
             linux_session: Mutex::new(Some(session)),
             linux_software_fallback: software_fallback,
             linux_video_mid: Mutex::new(String::new()),
+            #[cfg(target_os = "linux")]
+            linux_keyframe_requested_at: Mutex::new(None),
             linux_codec: stream.codec,
         });
         let video_shared = Arc::clone(&shared);
@@ -1494,6 +1500,8 @@ impl MediaSession {
             linux_session: Mutex::new(Some(session)),
             linux_software_fallback: Arc::new(AtomicBool::new(false)),
             linux_video_mid: Mutex::new(String::new()),
+            #[cfg(target_os = "linux")]
+            linux_keyframe_requested_at: Mutex::new(None),
             linux_codec: stream.codec,
         });
         let video_shared = Arc::clone(&shared);
@@ -1995,6 +2003,8 @@ impl MediaSession {
             linux_software_fallback,
             #[cfg(target_os = "linux")]
             linux_video_mid: Mutex::new(String::new()),
+            #[cfg(target_os = "linux")]
+            linux_keyframe_requested_at: Mutex::new(None),
             #[cfg(target_os = "linux")]
             linux_codec: stream.codec,
         });
@@ -3879,11 +3889,26 @@ fn trigger_linux_fallback(
     let _ = host_commands.send(HostCommand::FallbackLinux { reason });
 }
 
+/// How long one keyframe request stands before a stream that still cannot decode asks again. The
+/// keyframe that answers a request can itself be lost on its way to the decoder, and nothing else
+/// would then ask for another.
+#[cfg(target_os = "linux")]
+const LINUX_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[cfg(target_os = "linux")]
 fn request_linux_keyframe(shared: &SharedPipeline, reason: &str) {
     shared.video_desynced.store(true, Ordering::Release);
-    if shared.keyframe_requested.swap(true, Ordering::AcqRel) {
-        return;
+    let now = Instant::now();
+    {
+        let mut requested_at = shared
+            .linux_keyframe_requested_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let pending = shared.keyframe_requested.swap(true, Ordering::AcqRel);
+        if pending && requested_at.is_some_and(|at| now.duration_since(at) < LINUX_KEYFRAME_RETRY) {
+            return;
+        }
+        *requested_at = Some(now);
     }
     let mid = shared
         .linux_video_mid
@@ -4817,8 +4842,26 @@ mod tests {
             linux_session: Mutex::new(None),
             linux_software_fallback: Arc::new(AtomicBool::new(false)),
             linux_video_mid: Mutex::new(String::new()),
+            #[cfg(target_os = "linux")]
+            linux_keyframe_requested_at: Mutex::new(None),
             linux_codec: stream.codec,
         };
+        // One keyframe request stands for a while, then a stream that is still stuck asks again.
+        *shared.linux_video_mid.lock().unwrap() = "video".to_owned();
+        let requested = |shared: &SharedPipeline| {
+            request_linux_keyframe(shared, "test");
+            matches!(
+                receiver.try_recv(),
+                Ok(MediaFeedback::RequestKeyframe { .. })
+            )
+        };
+        assert!(requested(&shared));
+        assert!(!requested(&shared));
+        *shared.linux_keyframe_requested_at.lock().unwrap() =
+            Instant::now().checked_sub(LINUX_KEYFRAME_RETRY);
+        assert!(requested(&shared));
+        assert!(!requested(&shared));
+
         let format = |pixel_format| StreamFormat {
             pixel_format,
             color_transfer: ColorTransfer::Sdr,
@@ -5608,6 +5651,8 @@ mod tests {
             linux_software_fallback: Arc::new(AtomicBool::new(true)),
             #[cfg(target_os = "linux")]
             linux_video_mid: Mutex::new(String::new()),
+            #[cfg(target_os = "linux")]
+            linux_keyframe_requested_at: Mutex::new(None),
             #[cfg(target_os = "linux")]
             linux_codec: MediaVideoCodec::H264,
         });

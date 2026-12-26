@@ -103,8 +103,9 @@ impl SessionConfig {
             // retires a large frame or reallocates surfaces. Four frames is
             // too small for a 120 Hz stream and turns a harmless burst into a
             // decoder reset. Keep this bounded, but absorb roughly two frame
-            // batches before initiating keyframe recovery.
-            encoded_queue_depth: 16,
+            // batches (16), and next to them the burst that a repaired network
+            // gap releases (up to 20 at 360 fps), before keyframe recovery.
+            encoded_queue_depth: 36,
             decoded_queue_depth: 3,
             audio: Some(AudioConfig::default()),
         }
@@ -290,7 +291,14 @@ impl LinuxSession {
                 match thread::Builder::new()
                     .name("opennow-linux-audio".to_owned())
                     .spawn(move || {
-                        run_audio_worker(audio_config, queue, events, unavailable, audio_start_tx)
+                        run_audio_worker(
+                            audio_config,
+                            queue,
+                            events,
+                            unavailable,
+                            audio_start_tx,
+                            open_audio_sink,
+                        )
                     }) {
                     Ok(worker) => worker,
                     Err(error) => {
@@ -522,13 +530,11 @@ fn queue_video_command(
             },
             |queued| matches!(queued, VideoCommand::Decode { .. }),
         ) {
-            QueuePush::Added => {
+            // The outcome is about this frame. Older frames that made way for the keyframe were
+            // undecodable, and reporting them would tell the caller that recovery failed.
+            QueuePush::Added | QueuePush::DroppedOldest => {
                 needs_keyframe.store(false, Ordering::Release);
                 Ok(PushOutcome::Queued)
-            }
-            QueuePush::DroppedOldest => {
-                needs_keyframe.store(false, Ordering::Release);
-                Ok(PushOutcome::DroppedOldest)
             }
             QueuePush::Full => Ok(PushOutcome::DroppedOldest),
             QueuePush::Closed => Err(Error::QueueClosed),
@@ -563,6 +569,7 @@ fn queue_video_command(
                     QueuePush::Closed => return Err(Error::QueueClosed),
                     QueuePush::Added | QueuePush::DroppedOldest => {
                         needs_keyframe.store(false, Ordering::Release);
+                        return Ok(PushOutcome::Queued);
                     }
                     QueuePush::Full => {}
                 }
@@ -973,12 +980,55 @@ fn submit_audio_packet(
 /// Undecodable packets, with no surround packet decoded yet, before falling back to stereo.
 const SURROUND_FALLBACK_FAILURES: u32 = 3;
 
+/// Paces attempts to open a lost audio output again, for as long as the session lasts.
+///
+/// On a TV box the output is the TV. It can go away for seconds, when the picture mode or the
+/// input changes, or for much longer, when it is switched off, and it comes back unannounced.
+#[derive(Default)]
+struct AudioOutputRetry {
+    lost: bool,
+    retry_at: Option<Instant>,
+    delay: Duration,
+    reopened_at: Option<Instant>,
+}
+
+impl AudioOutputRetry {
+    const FIRST_DELAY: Duration = Duration::from_secs(1);
+    const MAX_DELAY: Duration = Duration::from_secs(8);
+
+    fn waiting(&self, now: Instant) -> bool {
+        self.lost && self.retry_at.is_some_and(|retry_at| now < retry_at)
+    }
+
+    fn record_loss(&mut self, now: Instant) {
+        // An output that opens and fails again soon is still broken, so the delay keeps growing.
+        let held = self
+            .reopened_at
+            .take()
+            .is_some_and(|reopened_at| now.duration_since(reopened_at) >= Self::MAX_DELAY);
+        self.delay = if held || self.delay.is_zero() {
+            Self::FIRST_DELAY
+        } else {
+            (self.delay * 2).min(Self::MAX_DELAY)
+        };
+        self.lost = true;
+        self.retry_at = Some(now + self.delay);
+    }
+
+    fn record_reopen(&mut self, now: Instant) {
+        self.lost = false;
+        self.retry_at = None;
+        self.reopened_at = Some(now);
+    }
+}
+
 fn run_audio_worker(
     mut config: AudioConfig,
     packets: Arc<BoundedQueue<AudioPacket>>,
     events: EventQueue,
     unavailable: Arc<AtomicBool>,
     startup: mpsc::SyncSender<Result<AudioBackend>>,
+    open_sink: impl Fn(&AudioConfig) -> Result<Box<dyn AudioSink + Send>>,
 ) {
     let mut opus = match OpusDecoder::open(&config) {
         Ok(decoder) => decoder,
@@ -987,7 +1037,7 @@ fn run_audio_worker(
             return;
         }
     };
-    let mut sink: Box<dyn AudioSink + Send> = match open_audio_sink(&config) {
+    let mut sink: Box<dyn AudioSink + Send> = match open_sink(&config) {
         Ok(sink) => sink,
         Err(error) => {
             let _ = startup.send(Err(error));
@@ -1003,6 +1053,9 @@ fn run_audio_worker(
         resets: 0,
     };
     let mut rebuild_decoder = false;
+    let mut output_retry = AudioOutputRetry::default();
+    // Set from reopening a lost output until it has accepted audio.
+    let mut recovering_from = None;
     // If surround was requested but the server keeps sending stereo, surround packets
     // never decode. After a few failures with no surround packet decoded, play stereo
     // and ignore the surround layout for the rest of the session.
@@ -1023,7 +1076,7 @@ fn run_audio_worker(
                     &mut sink,
                     Box::new(ClosedAudioSink(backend)),
                 ));
-                open_audio_sink(&stereo).map(|output| (decoder, output))
+                open_sink(&stereo).map(|output| (decoder, output))
             });
             match reopened {
                 Ok((decoder, output)) => {
@@ -1080,6 +1133,26 @@ fn run_audio_worker(
             QueuePop::TimedOut => continue,
             QueuePop::Closed => break,
         };
+        if output_retry.waiting(Instant::now()) {
+            continue;
+        }
+        if output_retry.lost {
+            // The stream moved on while there was no output, so the decoder starts afresh too.
+            let reopened = OpusDecoder::open(&config)
+                .and_then(|decoder| open_sink(&config).map(|output| (decoder, output)));
+            let Ok((decoder, output)) = reopened else {
+                output_retry.record_loss(Instant::now());
+                continue;
+            };
+            opus = decoder;
+            sink = output;
+            let from = std::mem::replace(&mut backend, sink.backend());
+            if from != backend {
+                emit(&events, BackendEvent::AudioSelected(backend));
+            }
+            recovering_from = Some(from);
+            output_retry.record_reopen(Instant::now());
+        }
         if let Some(layout) = packet.layout.as_deref()
             && !surround_refused
             && config.channel_layout().ok().as_ref() != Some(layout)
@@ -1092,7 +1165,7 @@ fn run_audio_worker(
                     &mut sink,
                     Box::new(ClosedAudioSink(backend)),
                 ));
-                open_audio_sink(&next).map(|output| (decoder, output))
+                open_sink(&next).map(|output| (decoder, output))
             });
             match reopened {
                 Ok((decoder, output)) => {
@@ -1152,16 +1225,12 @@ fn run_audio_worker(
             ) {
                 Ok(()) => {}
                 Err(AudioWriteError::Closed) => return,
-                Err(AudioWriteError::Failed { backend, reason }) => {
-                    audio_unavailable(
-                        &packets,
-                        &events,
-                        &unavailable,
-                        backend,
-                        &recovery,
-                        format!("audio output was lost and could not be replaced: {reason}"),
-                    );
-                    return;
+                Err(AudioWriteError::Failed) => {
+                    // Release the device: a display that is switching modes or waking up
+                    // needs it closed before it can be opened again.
+                    sink = Box::new(ClosedAudioSink(backend));
+                    output_retry.record_loss(Instant::now());
+                    continue;
                 }
             }
         }
@@ -1195,18 +1264,21 @@ fn run_audio_worker(
             }
         };
         match write_audio(&mut sink, &mut backend, &config, &events, pcm, &cancelled) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(from) = recovering_from.take() {
+                    emit(
+                        &events,
+                        BackendEvent::AudioOutputRecovered { from, to: backend },
+                    );
+                }
+            }
             Err(AudioWriteError::Closed) => return,
-            Err(AudioWriteError::Failed { backend, reason }) => {
-                audio_unavailable(
-                    &packets,
-                    &events,
-                    &unavailable,
-                    backend,
-                    &recovery,
-                    format!("audio output was lost and could not be replaced: {reason}"),
-                );
-                return;
+            Err(AudioWriteError::Failed) => {
+                // Release the device: a display that is switching modes or waking up
+                // needs it closed before it can be opened again.
+                sink = Box::new(ClosedAudioSink(backend));
+                output_retry.record_loss(Instant::now());
+                continue;
             }
         }
     }
@@ -1243,10 +1315,8 @@ impl AudioSink for ClosedAudioSink {
 
 enum AudioWriteError {
     Closed,
-    Failed {
-        backend: AudioBackend,
-        reason: String,
-    },
+    /// No output takes audio at the moment. The events say why.
+    Failed,
 }
 
 fn write_audio(
@@ -1261,12 +1331,11 @@ fn write_audio(
         if cancelled() {
             return Err(AudioWriteError::Closed);
         }
-        let message = error.to_string();
         emit(
             events,
             BackendEvent::AudioOutputError {
                 backend: *backend,
-                message: message.clone(),
+                message: error.to_string(),
             },
         );
         let restarted = sink.restart().and_then(|restarted| {
@@ -1312,10 +1381,7 @@ fn write_audio(
                             message: fallback_error.to_string(),
                         },
                     );
-                    return Err(AudioWriteError::Failed {
-                        backend: fallback_backend,
-                        reason: fallback_error.to_string(),
-                    });
+                    return Err(AudioWriteError::Failed);
                 }
                 let lost_backend = *backend;
                 *backend = fallback_backend;
@@ -1340,10 +1406,7 @@ fn write_audio(
                 );
             }
         }
-        return Err(AudioWriteError::Failed {
-            backend: *backend,
-            reason: message,
-        });
+        return Err(AudioWriteError::Failed);
     }
     Ok(())
 }
@@ -2122,6 +2185,24 @@ mod tests {
     }
 
     #[test]
+    fn a_keyframe_that_overflows_the_queue_is_reported_as_queued() {
+        let commands = BoundedQueue::new(1);
+        let events = Arc::new(BoundedQueue::new(8));
+        let generation = AtomicU64::new(0);
+        let needs_keyframe = AtomicBool::new(false);
+        for (timestamp_us, keyframe) in [(0, false), (1, true)] {
+            let frame = EncodedVideoFrame::new(vec![1], timestamp_us, keyframe).unwrap();
+            assert_eq!(
+                queue_video_command(&commands, &events, &generation, &needs_keyframe, frame)
+                    .unwrap(),
+                PushOutcome::Queued
+            );
+        }
+        assert!(!needs_keyframe.load(Ordering::Acquire));
+        assert_eq!(commands.len(), 1);
+    }
+
+    #[test]
     fn overflow_preserves_recovery_keyframe_and_rejects_inter_frames_until_it_arrives() {
         let commands = BoundedQueue::new(2);
         let events = Arc::new(BoundedQueue::new(8));
@@ -2191,7 +2272,7 @@ mod tests {
                 frame(4, true),
             )
             .unwrap(),
-            PushOutcome::DroppedOldest
+            PushOutcome::Queued
         );
         assert!(!needs_keyframe.load(Ordering::Acquire));
         assert_eq!(
@@ -2301,7 +2382,14 @@ mod tests {
             thread::Builder::new()
                 .name("opennow-test-audio-policy".to_owned())
                 .spawn(move || {
-                    super::run_audio_worker(config, packets, events, unavailable, startup_tx)
+                    super::run_audio_worker(
+                        config,
+                        packets,
+                        events,
+                        unavailable,
+                        startup_tx,
+                        super::open_audio_sink,
+                    )
                 })
                 .expect("audio worker")
         };
@@ -2588,69 +2676,68 @@ mod tests {
         worker.join().expect("audio worker thread");
     }
 
-    fn drive_until_audio_unavailable(
-        packets: &Arc<super::BoundedQueue<super::AudioPacket>>,
+    /// Feeds the worker until an event matches or five seconds have passed.
+    fn drive_audio_until(
+        packets: &super::BoundedQueue<super::AudioPacket>,
         events: &super::EventQueue,
+        done: impl Fn(&super::BackendEvent) -> bool,
     ) -> Vec<super::BackendEvent> {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut observed = Vec::new();
-        let mut pushed = 0_u64;
-        while std::time::Instant::now() < deadline {
-            observed.extend(collect_events(events));
-            if observed
-                .iter()
-                .any(|event| matches!(event, super::BackendEvent::AudioUnavailable { .. }))
-            {
-                break;
-            }
-            if pushed < 64 {
-                packets.push(audio_packet(&VALID_OPUS_PACKET, (pushed as u32) * 960));
-                pushed += 1;
-            }
+        let mut pushed = 0_u32;
+        while std::time::Instant::now() < deadline && !observed.iter().any(&done) {
+            packets.push(audio_packet(&VALID_OPUS_PACKET, pushed * 960));
+            pushed += 1;
             thread::sleep(Duration::from_millis(2));
+            observed.extend(collect_events(events));
         }
-        observed.extend(collect_events(events));
         observed
     }
 
+    fn assert_audio_only_paused(
+        observed: &[super::BackendEvent],
+        packets: &super::BoundedQueue<super::AudioPacket>,
+        unavailable: &AtomicBool,
+    ) {
+        assert!(
+            !observed.iter().any(|event| matches!(
+                event,
+                super::BackendEvent::StateChanged(_) | super::BackendEvent::AudioUnavailable { .. }
+            )),
+            "a lost output must only pause audio, saw {observed:?}"
+        );
+        assert!(!packets.is_closed());
+        assert!(!unavailable.load(Ordering::Acquire));
+    }
+
     #[test]
-    fn failing_audio_output_disables_audio_only() {
+    fn failing_audio_output_pauses_audio_only() {
         let (packets, unavailable, events, worker) = spawn_audio_worker(audio_worker_config(
             "opennow_test_failing_output",
             crate::AudioBackendPreference::AlsaOnly,
         ));
-        let observed = drive_until_audio_unavailable(&packets, &events);
-        assert!(
-            observed.iter().any(|event| matches!(
+        let failed = |event: &super::BackendEvent| {
+            matches!(
                 event,
                 super::BackendEvent::AudioOutputError { backend, message }
                     if *backend == crate::AudioBackend::Alsa
                         && message.contains("Input/output error")
-            )),
+            )
+        };
+        let observed = drive_audio_until(&packets, &events, failed);
+        assert!(
+            observed.iter().any(failed),
             "expected an audio output error, saw {observed:?}"
         );
+        // The second attempt opens the output again and fails the same way.
+        let second = drive_audio_until(&packets, &events, failed);
         assert!(
-            observed.iter().any(|event| matches!(
-                event,
-                super::BackendEvent::AudioUnavailable { backend, .. }
-                    if *backend == crate::AudioBackend::Alsa
-            )),
-            "expected audio to be disabled, saw {observed:?}"
+            second.iter().any(failed),
+            "expected a retry, saw {second:?}"
         );
-        assert!(
-            !observed
-                .iter()
-                .any(|event| matches!(event, super::BackendEvent::StateChanged(_))),
-            "an audio output failure must not fail the shared session, saw {observed:?}"
-        );
-        assert!(
-            observed
-                .iter()
-                .all(|event| !matches!(event, super::BackendEvent::AudioOutputRecovered { .. })),
-            "a terminal output failure must not report recovery, saw {observed:?}"
-        );
-        assert!(packets.is_closed());
-        assert!(unavailable.load(Ordering::Acquire));
+        assert_audio_only_paused(&observed, &packets, &unavailable);
+        assert_audio_only_paused(&second, &packets, &unavailable);
+        packets.close();
         worker.join().expect("audio worker thread");
     }
 
@@ -2661,15 +2748,20 @@ mod tests {
             ..audio_worker_config("unused", crate::AudioBackendPreference::AlsaOnly)
         };
         let (packets, unavailable, events, worker) = spawn_audio_worker(config);
-        let observed = drive_until_audio_unavailable(&packets, &events);
-        assert!(
-            observed.iter().any(|event| matches!(
+        let refused = |event: &super::BackendEvent| {
+            matches!(
                 event,
                 super::BackendEvent::AudioOutputError { message, .. }
                     if message.contains("forbids fallback")
-            )),
-            "a fixed route must refuse fallback, saw {observed:?}"
+            )
+        };
+        let mut observed = drive_audio_until(&packets, &events, refused);
+        let second = drive_audio_until(&packets, &events, refused);
+        assert!(
+            observed.iter().any(refused) && second.iter().any(refused),
+            "a fixed route must refuse fallback each time, saw {observed:?} and {second:?}"
         );
+        observed.extend(second);
         assert_eq!(
             observed
                 .iter()
@@ -2678,15 +2770,74 @@ mod tests {
             1,
             "a fixed route must never select another sink, saw {observed:?}"
         );
-        assert!(
-            !observed
-                .iter()
-                .any(|event| matches!(event, super::BackendEvent::StateChanged(_))),
-            "a fixed output failure must not fail the shared session, saw {observed:?}"
-        );
-        assert!(packets.is_closed());
-        assert!(unavailable.load(Ordering::Acquire));
+        assert_audio_only_paused(&observed, &packets, &unavailable);
+        packets.close();
         worker.join().expect("audio worker thread");
+    }
+
+    #[test]
+    fn a_lost_audio_output_plays_again_once_it_is_back() {
+        use_audio_failure_fixture();
+        let packets = Arc::new(super::BoundedQueue::new(64));
+        let events: super::EventQueue = Arc::new(super::BoundedQueue::new(512));
+        let unavailable = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicU64::new(0));
+        let (startup_tx, startup_rx) = mpsc::sync_channel(1);
+        let config = super::AudioConfig {
+            output_device: "alsa:opennow_test_failing_output".to_owned(),
+            ..audio_worker_config("unused", crate::AudioBackendPreference::AlsaOnly)
+        };
+        let worker = {
+            let (packets, events) = (Arc::clone(&packets), Arc::clone(&events));
+            let (unavailable, opened) = (Arc::clone(&unavailable), Arc::clone(&opened));
+            thread::spawn(move || {
+                super::run_audio_worker(config, packets, events, unavailable, startup_tx, |_| {
+                    // The first output breaks at once and its replacement works.
+                    if opened.fetch_add(1, Ordering::AcqRel) == 0 {
+                        Ok(rejecting_output_sink(crate::AudioBackend::Alsa))
+                    } else {
+                        super::open_audio_sink(&audio_worker_config(
+                            "opennow_test_output",
+                            crate::AudioBackendPreference::AlsaOnly,
+                        ))
+                    }
+                })
+            })
+        };
+        assert!(matches!(
+            startup_rx.recv_timeout(Duration::from_secs(3)),
+            Ok(Ok(_))
+        ));
+        let recovered = |event: &super::BackendEvent| {
+            matches!(event, super::BackendEvent::AudioOutputRecovered { .. })
+        };
+        let observed = drive_audio_until(&packets, &events, recovered);
+        assert!(observed.iter().any(recovered), "saw {observed:?}");
+        assert_eq!(opened.load(Ordering::Acquire), 2);
+        assert!(!unavailable.load(Ordering::Acquire));
+        packets.close();
+        worker.join().expect("audio worker thread");
+    }
+
+    #[test]
+    fn audio_output_retries_slow_down_until_an_output_holds() {
+        let start = std::time::Instant::now();
+        let mut retry = super::AudioOutputRetry::default();
+        let mut now = start;
+        for seconds in [1, 2, 4, 8, 8] {
+            retry.record_loss(now);
+            let delay = Duration::from_secs(seconds);
+            assert!(retry.waiting(now + delay - Duration::from_millis(1)));
+            now += delay;
+            assert!(!retry.waiting(now));
+        }
+        // Reopening is not enough to start over; it has to last.
+        retry.record_reopen(now);
+        retry.record_loss(now + Duration::from_secs(1));
+        assert!(retry.waiting(now + Duration::from_secs(8)));
+        retry.record_reopen(now);
+        retry.record_loss(now + Duration::from_secs(60));
+        assert!(!retry.waiting(now + Duration::from_secs(61)));
     }
 
     #[test]

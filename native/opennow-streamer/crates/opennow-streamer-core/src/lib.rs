@@ -128,10 +128,16 @@ enum State {
     Connected,
 }
 
-const ENCODED_MEDIA_QUEUE_CAPACITY: usize = 8;
 const NVST_RECOVERY_ATTEMPT_LIMIT: usize = 1;
 const NATIVE_INPUT_POLL_INTERVAL: Duration = Duration::from_micros(250);
 const MAX_STREAM_FPS: u32 = 360;
+/// A retransmission that closes a gap releases every frame held behind it at once: one reorder
+/// wait of video and the repaired frame. A frame that finds no room breaks the chain and costs
+/// a keyframe, which would undo the repair.
+const ENCODED_MEDIA_QUEUE_CAPACITY: usize =
+    (opennow_streamer_transport::nvst::REORDER_WAIT.as_millis() as usize * MAX_STREAM_FPS as usize)
+        .div_ceil(1_000)
+        + 1;
 
 trait NvstSessionResources {
     fn take_rumble(&self) -> ([Option<NvstControllerRumble>; 4], usize) {

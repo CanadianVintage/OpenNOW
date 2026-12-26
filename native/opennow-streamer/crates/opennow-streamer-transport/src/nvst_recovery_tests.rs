@@ -57,11 +57,12 @@ fn multiple_reorder_gaps_do_not_revalidate_post_gap_references() {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            frames,
-            [(100, false, false), (101, false, true)],
-            "fec={fec}"
-        );
+        // The FEC queue also hands over the complete frame between the two gaps.
+        let mut expected = vec![(100, false, false), (101, false, true)];
+        if fec {
+            expected.insert(0, (2, true, false));
+        }
+        assert_eq!(frames, expected, "fec={fec}");
         assert!(receiver.config.feedback.keyframe_request_pending());
     }
 }
@@ -890,8 +891,8 @@ fn fec_timer_expiry_drains_complete_successors_without_another_packet() {
     };
     assert!(reorder.push(packet(0), layout(1, 0), now).ready.is_empty());
     assert_eq!(
-        reorder.push(packet(2), layout(2, 0), now).nack,
-        Some((1, 1))
+        reorder.push(packet(2), layout(2, 0), now).nacks,
+        [(1, 1)]
     );
     assert!(reorder.push(packet(3), layout(2, 1), now).ready.is_empty());
     assert!(
@@ -957,4 +958,143 @@ fn rfi_retries_preserve_the_episode_deadline_and_stop_on_recovery() {
         .poll_recovery(stream.origin + Duration::from_secs(1));
     assert_eq!(stream.feedback.frame_invalidation.take(), None);
     assert!(!stream.feedback.keyframe_request_pending());
+}
+
+/// One frame is one block of two data shards and one parity shard, at indices 3n, 3n+1 and 3n+2.
+fn fec_shard(frame: u32, shard_index: usize) -> (RtpPacket, FecPacketLayout) {
+    let index = u64::from(frame) * 3 + shard_index as u64;
+    let plaintext = build_plaintext_rtp(index as u16, FLAG_SOF, frame, &[0, 0, 0, 1, 0x65]);
+    (
+        RtpPacket {
+            index,
+            header: RtpHeader::parse(&plaintext).unwrap(),
+            plaintext,
+            origin: RtpPacketOrigin::Authenticated,
+        },
+        FecPacketLayout {
+            frame_index: frame,
+            block_index: 0,
+            last_block_index: 0,
+            shard_index,
+            data_shards: 2,
+            parity_shards: 1,
+        },
+    )
+}
+
+fn push_shard(
+    reorder: &mut FecReorderBuffer,
+    frame: u32,
+    shard_index: usize,
+    now: Instant,
+) -> ReorderResult {
+    let (packet, layout) = fec_shard(frame, shard_index);
+    reorder.push(packet, layout, now)
+}
+
+fn ready_indices(result: &ReorderResult) -> Vec<u64> {
+    result.ready.iter().map(|packet| packet.index).collect()
+}
+
+fn packet_gap(first_missing_index: u64, last_missing_index: u64) -> Option<NvstRecovery> {
+    Some(NvstRecovery::PacketGap {
+        first_missing_index,
+        last_missing_index,
+    })
+}
+
+#[test]
+fn gaps_from_one_burst_are_requested_at_once_and_expire_together() {
+    let origin = Instant::now();
+    let at = |ms| origin + Duration::from_millis(ms);
+    let mut reorder = FecReorderBuffer::new(48);
+    // Frames 0 and 1 lose a packet each, frame 2 is whole, all of frame 3 is lost, 4 is whole.
+    push_shard(&mut reorder, 0, 0, at(0));
+    assert_eq!(push_shard(&mut reorder, 1, 0, at(8)).nacks, [(1, 1)]);
+    assert_eq!(push_shard(&mut reorder, 2, 0, at(16)).nacks, [(4, 4)]);
+    push_shard(&mut reorder, 2, 1, at(16));
+    assert_eq!(push_shard(&mut reorder, 4, 0, at(32)).nacks, [(9, 11)]);
+    push_shard(&mut reorder, 4, 1, at(32));
+
+    let wait = MJOLNIR_REORDER_DEQUEUE_TIMEOUT;
+    assert_eq!(reorder.poll_deadline(at(7) + wait).recovery, None);
+    assert_eq!(reorder.poll_deadline(at(8) + wait).recovery, packet_gap(1, 1));
+    // The second gap ends 8 ms after the first and not a whole wait later.
+    let second = reorder.poll_deadline(at(16) + wait);
+    assert_eq!(second.recovery, packet_gap(4, 4));
+    assert_eq!(ready_indices(&second), [6, 7]);
+    let third = reorder.poll_deadline(at(32) + wait);
+    assert_eq!(third.recovery, packet_gap(9, 11));
+    assert_eq!(ready_indices(&third), [12, 13]);
+    assert!(!third.more);
+}
+
+#[test]
+fn frames_between_two_expired_gaps_are_handed_over() {
+    let origin = Instant::now();
+    let mut reorder = FecReorderBuffer::new(48);
+    push_shard(&mut reorder, 0, 0, origin);
+    push_shard(&mut reorder, 1, 0, origin);
+    push_shard(&mut reorder, 1, 1, origin);
+    push_shard(&mut reorder, 2, 0, origin);
+    push_shard(&mut reorder, 3, 0, origin);
+    push_shard(&mut reorder, 3, 1, origin);
+
+    let late = origin + MJOLNIR_REORDER_DEQUEUE_TIMEOUT;
+    let first = reorder.poll_deadline(late);
+    assert_eq!(first.recovery, packet_gap(1, 1));
+    assert_eq!(ready_indices(&first), [3, 4]);
+    assert!(first.more);
+    let second = reorder.poll_deadline(late);
+    assert_eq!(second.recovery, packet_gap(7, 7));
+    assert_eq!(ready_indices(&second), [9, 10]);
+    assert!(!second.more);
+}
+
+#[test]
+fn a_block_landing_in_a_hole_keeps_the_original_deadline() {
+    let origin = Instant::now();
+    let mut reorder = FecReorderBuffer::new(48);
+    push_shard(&mut reorder, 0, 0, origin);
+    push_shard(&mut reorder, 0, 1, origin);
+    assert_eq!(push_shard(&mut reorder, 2, 0, origin).nacks, [(3, 5)]);
+    let later = origin + Duration::from_millis(40);
+    assert!(push_shard(&mut reorder, 1, 0, later).nacks.is_empty());
+    let result = reorder.poll_deadline(origin + MJOLNIR_REORDER_DEQUEUE_TIMEOUT);
+    assert_eq!(result.recovery, packet_gap(4, 4));
+}
+
+#[test]
+fn a_damaged_block_requests_all_its_missing_runs() {
+    let mut reorder = FecReorderBuffer::new(48);
+    let now = Instant::now();
+    let shard = |index: u64, frame, shard_index| {
+        let (mut packet, mut layout) = fec_shard(frame, 0);
+        packet.index = index;
+        layout.shard_index = shard_index;
+        layout.data_shards = 6;
+        (packet, layout)
+    };
+    for shard_index in [0, 2, 5] {
+        let (packet, layout) = shard(shard_index as u64, 0, shard_index);
+        assert!(reorder.push(packet, layout, now).nacks.is_empty());
+    }
+    let (packet, layout) = shard(7, 1, 0);
+    assert_eq!(reorder.push(packet, layout, now).nacks, [(1, 1), (3, 4)]);
+}
+
+#[test]
+fn abandoning_one_gap_keeps_later_requests_and_first_requests_go_first() {
+    let feedback = NvstFeedbackState::default();
+    let now = Instant::now();
+    feedback.request_nack(5, 5, now);
+    assert_eq!(feedback.take_nack(now, None), Some((5, 5)));
+    feedback.request_nack(9, 10, now);
+    let retry = now + NACK_RETRY_INTERVAL;
+    assert_eq!(feedback.take_nack(retry, None), Some((9, 10)));
+    assert_eq!(feedback.take_nack(retry, None), Some((5, 5)));
+    feedback.forget_nacks_through(5);
+    let again = retry + NACK_RETRY_INTERVAL;
+    assert_eq!(feedback.take_nack(again, None), Some((9, 10)));
+    assert_eq!(feedback.take_nack(again, None), None);
 }
