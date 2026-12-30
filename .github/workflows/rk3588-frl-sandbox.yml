@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       armbian_url:
-        description: Armbian .img.xz URL to start from (leave empty for the newest trixie minimal)
+        description: Armbian .img.xz URL to start from (leave empty for the pinned one, ARMBIAN_IMAGE)
         type: string
         default: ""
   pull_request:
@@ -34,6 +34,10 @@ env:
   SWAY_REF: "1.12"
   WLROOTS_REF: "0.20.1"
   MPP_REF: 9b56348cc61393c84662e6d6dd78feae67773a36
+  # The Armbian image Beta starts from. Pinned, because Armbian stopped listing
+  # an edge image for this board on 2026-12-30 and the lookup found nothing.
+  # Beta replaces its kernel, so only the base system comes from it.
+  ARMBIAN_IMAGE: https://github.com/armbian/community/releases/download/26.11.0-trunk.137/Armbian_community_26.11.0-trunk.137_Orangepi5-max_trixie_edge_7.3.5_minimal.img.xz
 
 jobs:
   # Beta gets the app from the commit being built. Stable keeps its own, older
@@ -227,7 +231,7 @@ jobs:
 
       - name: Build image with the GameCloud kernel
         env:
-          ARMBIAN_URL: ${{ inputs.armbian_url }}
+          ARMBIAN_URL: ${{ inputs.armbian_url || env.ARMBIAN_IMAGE }}
         run: |
           debs=("$RUNNER_TEMP"/opennow/*.deb)
           [[ ${#debs[@]} -eq 1 && -f "${debs[0]}" ]]
