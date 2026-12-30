@@ -16,6 +16,9 @@ HDMI Forum VTEM data set (Organization_ID 1, Data_Set_Tag 1, 4 bytes).
 As other drivers do, the base front porch and refresh rate are only
 filled in for timings that are not a CTA-861 VIC.
 
+PB0 End is only set when no feature is in use, as in NVIDIA's open driver.
+AMD's driver and Collabora's Rockchip VRR series never set it for VRR.
+
 Add KUnit tests for the range check and the packet bytes.
 
 OpenNOW sandbox patch, not from Collabora.
@@ -23,18 +26,18 @@ OpenNOW sandbox patch, not from Collabora.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01W63qWysuhz49gLgeCxcAQF
 ---
- drivers/gpu/drm/display/drm_hdmi_helper.c  | 121 ++++++++
+ drivers/gpu/drm/display/drm_hdmi_helper.c  | 124 ++++++++
  drivers/gpu/drm/tests/Makefile             |   1 +
- drivers/gpu/drm/tests/drm_hdmi_vtem_test.c | 325 +++++++++++++++++++++
+ drivers/gpu/drm/tests/drm_hdmi_vtem_test.c | 328 +++++++++++++++++++++
  include/drm/display/drm_hdmi_helper.h      |  33 +++
- 4 files changed, 480 insertions(+)
+ 4 files changed, 486 insertions(+)
  create mode 100644 drivers/gpu/drm/tests/drm_hdmi_vtem_test.c
 
 diff --git a/drivers/gpu/drm/display/drm_hdmi_helper.c b/drivers/gpu/drm/display/drm_hdmi_helper.c
 index 9c0793be6144..65116fd309fc 100644
 --- a/drivers/gpu/drm/display/drm_hdmi_helper.c
 +++ b/drivers/gpu/drm/display/drm_hdmi_helper.c
-@@ -1422,3 +1422,124 @@ int drm_connector_hdmi_disable_frl(struct drm_connector *connector)
+@@ -1422,3 +1422,127 @@ int drm_connector_hdmi_disable_frl(struct drm_connector *connector)
  	return 0;
  }
  EXPORT_SYMBOL(drm_connector_hdmi_disable_frl);
@@ -108,12 +111,12 @@ index 9c0793be6144..65116fd309fc 100644
 + *
 + * Packs @vtem as a single HDMI 2.1 Extended Metadata Packet (HB0..HB2 then
 + * PB0..PB27). The packet carries one complete data set, so it is both the
-+ * first and the last packet (HB1) and starts and ends the data set (PB0 New
-+ * and End). The VTEM data set uses Organization_ID 1 (HDMI Forum),
-+ * Data_Set_Tag 1 and a length of 4 bytes (MD0..MD3).
++ * first and the last packet (HB1). The VTEM data set uses Organization_ID 1
++ * (HDMI Forum), Data_Set_Tag 1 and a length of 4 bytes (MD0..MD3).
 + *
 + * When neither VRR nor Fast Vactive is in use, the data set length is 0, as
-+ * HDMI 2.1 asks a source that keeps sending VTEM with no feature enabled.
++ * HDMI 2.1 asks a source that keeps sending VTEM with no feature enabled, and
++ * PB0 End is set. End is never set while a feature is in use.
 + *
 + * Returns:
 + * The number of bytes packed (%DRM_HDMI_VTEM_SIZE), or -ENOSPC if @buffer is
@@ -137,8 +140,11 @@ index 9c0793be6144..65116fd309fc 100644
 +	hb[1] = BIT(7) | BIT(6);	/* first and last packet */
 +	hb[2] = 0;			/* sequence index */
 +
-+	/* PB0: New, End, DS_Type 0 (periodic), VFR, Sync */
-+	pb[0] = BIT(7) | BIT(6) | BIT(2) | BIT(1);
++	/*
++	 * PB0: New, DS_Type 0 (periodic), VFR. End tells the sink the data set
++	 * is going away, so it must stay clear while a feature is in use.
++	 */
++	pb[0] = BIT(7) | BIT(2) | (features ? 0 : BIT(6));
 +	pb[2] = 1;			/* Organization_ID: HDMI Forum */
 +	pb[3] = 0;			/* Data_Set_Tag (MSB) */
 +	pb[4] = 1;			/* Data_Set_Tag (LSB): VTEM */
@@ -176,7 +182,7 @@ new file mode 100644
 index 000000000000..07c3c18f0af6
 --- /dev/null
 +++ b/drivers/gpu/drm/tests/drm_hdmi_vtem_test.c
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,328 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * KUnit tests for the HDMI 2.1 VRR helpers: the sink VRR range check and
@@ -319,13 +325,16 @@ index 000000000000..07c3c18f0af6
 +	KUNIT_EXPECT_FALSE(test, drm_hdmi_vrr_mode_in_range(&info, &mode_1080i60));
 +}
 +
-+/* The header and PB0..PB6 that every VTEM carries */
++/*
++ * The header and PB0..PB6 that every VTEM carries. PB0 End (0x40) is only
++ * set when no feature is in use: set with VRR on, it tells the sink to stop.
++ */
 +static void expect_vtem_header(struct kunit *test, const u8 *buf, u8 length)
 +{
 +	KUNIT_EXPECT_EQ(test, buf[0], 0x7f);	/* HB0: Extended Metadata Packet */
 +	KUNIT_EXPECT_EQ(test, buf[1], 0xc0);	/* HB1: first and last packet */
 +	KUNIT_EXPECT_EQ(test, buf[2], 0x00);	/* HB2: sequence index 0 */
-+	KUNIT_EXPECT_EQ(test, buf[3], 0xc6);	/* PB0: New, End, VFR, Sync */
++	KUNIT_EXPECT_EQ(test, buf[3], length ? 0x84 : 0xc4);	/* PB0: New, VFR (End) */
 +	KUNIT_EXPECT_EQ(test, buf[4], 0x00);	/* PB1: reserved */
 +	KUNIT_EXPECT_EQ(test, buf[5], 0x01);	/* PB2: Organization_ID 1 */
 +	KUNIT_EXPECT_EQ(test, buf[6], 0x00);	/* PB3: Data_Set_Tag MSB */
